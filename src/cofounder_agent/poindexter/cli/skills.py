@@ -5,7 +5,7 @@ Wraps ``services.skill_importer`` so the operator can:
 - ``poindexter skills import <source> [--pack imported] [--force]``
   — fetch, validate, and install a SKILL.md
 - ``poindexter skills list [--json]``
-  — show all installed skills (DB catalog or disk scan)
+  — show the imported skills (DB catalog or disk scan)
 - ``poindexter skills remove <name>``
   — delete a skill with confirmation
 - ``poindexter skills update <name>``
@@ -129,7 +129,7 @@ def import_skill_cmd(source: str, pack: str, force: bool) -> None:
 @skills_group.command("list")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
 def list_skills_cmd(as_json: bool) -> None:
-    """List all installed skills."""
+    """List the skills you imported. The ones Poindexter ships are not shown."""
 
     async def _impl() -> None:
 
@@ -162,7 +162,7 @@ def list_skills_cmd(as_json: bool) -> None:
             return
 
         if not skills:
-            click.echo("No skills installed.")
+            click.echo("No imported skills.")
             return
 
         click.echo(f"{'Name':<30} {'Pack':<12} {'License':<14} {'Prompts':>7}")
@@ -185,7 +185,7 @@ def list_skills_cmd(as_json: bool) -> None:
 @click.argument("name")
 @click.confirmation_option(prompt="Are you sure you want to remove this skill?")
 def remove_skill_cmd(name: str) -> None:
-    """Remove an installed skill by name."""
+    """Remove an imported skill by name. A shipped one is refused."""
 
     async def _impl() -> None:
 

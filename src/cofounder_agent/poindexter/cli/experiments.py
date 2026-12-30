@@ -40,8 +40,7 @@ here as friendly CLI errors):
   promotion per the design doc's line 200-203. The CLI persists the
   winner_variant_label + conclusion_note, then prints the next-step
   guidance the operator follows to actually promote the winning config
-  (Langfuse production label for prompt variants,
-  ``app_settings.pipeline_writer_model`` for writer-model variants, etc.).
+  (``app_settings.pipeline_writer_model``).
   No silent code path moves prod defaults.
 
 Patterns match ``poindexter/cli/topics.py``: Click group, lazy
@@ -234,33 +233,33 @@ def experiments_create(
 @click.option(
     "--prompt-template", "prompt_template_key", default=None,
     help=(
-        "Override the prompt-template key for this variant. NULL means "
-        "inherit the niche default (held-constant axis)."
+        "Refused for now: the writer applies only --writer-model, so this "
+        "arm would run like the others."
     ),
 )
 @click.option(
     "--prompt-version", "prompt_template_version", type=int, default=None,
-    help="Override the prompt template version (integer).",
+    help="Refused for now, like --prompt-template.",
 )
 @click.option(
     "--writer-model", default=None,
     help=(
         "Override the writer model for this variant (e.g. ``gemma-4-31B-it-qat:latest``). "
-        "NULL means inherit the niche default."
+        "Leave it out to use the writer the site normally uses."
     ),
 )
 @click.option(
     "--rag-config", default=None,
     help=(
-        "JSON object merged into the niche-default rag_config. Use for "
-        "RAG-axis variants only (held-constant in Phase 1 prompt/model A/Bs)."
+        "JSON object. Refused for now, like --prompt-template."
     ),
 )
 @click.option(
     "--weight", type=float, default=1.0, show_default=True,
     help=(
-        "Allocation weight. Ignored by Phase 1 (uniform random); on the "
-        "schema for Phase 2's bandit."
+        "Share of articles this variant gets. Used only when "
+        "``experiment_weighted_selection_enabled`` is true; otherwise every "
+        "variant is equally likely."
     ),
 )
 def experiments_add_variant(
@@ -282,7 +281,7 @@ def experiments_add_variant(
       is locked once activated, per the scientific-method posture).
     - Duplicate ``--label`` within the experiment (DB UNIQUE
       ``(experiment_id, label)`` violation).
-    - Malformed ``--rag-config`` JSON.
+    - A prompt or RAG override (the writer applies only the model).
     """
     rag_config_parsed: dict = {}
     if rag_config:
@@ -520,8 +519,7 @@ def experiments_conclude(key: str, winner: str, note: str) -> None:
     Phase 1 is **manual promotion** — this command records the
     operator's decision but does NOT mutate any niche / app_settings
     default. The CLI prints the next-step guidance after the update
-    so the operator knows what to flip in Langfuse / app_settings to
-    actually promote the winning config to production.
+    so the operator knows which setting to change to promote the winner.
     """
     async def _impl():
         pool = await open_cli_pool()
@@ -557,13 +555,11 @@ def experiments_conclude(key: str, winner: str, note: str) -> None:
         click.echo(
             f"  * Prompt winner: {variant['prompt_template_key']}"
             + (f"/v{ver}" if ver else "")
-            + ". Promote in Langfuse by moving the production label to "
-            "this version."
+            + ". Edit that prompt in its SKILL.md pack and open a PR."
         )
     if not variant["writer_model"] and not variant["prompt_template_key"]:
         click.echo(
-            "  * (Winning variant has no overrides — was a control/RAG-only "
-            "test. No production flip required.)"
+            "  * (The winner is the writer already in use. Nothing to change.)"
         )
 
 

@@ -20,7 +20,8 @@ Exit codes (scriptable):
 * ``0`` healthy — no warn/fail;
 * ``1`` degraded — at least one warn/fail, or a check with a stale result
   (but no root down, not systemic);
-* ``2`` critical — a ROOT check failed OR the report is systemic.
+* ``2`` critical — a ROOT check failed, the report is systemic, the brain is
+  stale, or the database can't be reached to read the results at all.
 """
 
 from __future__ import annotations
@@ -219,8 +220,8 @@ def _exit_code(report: DoctorReport) -> int:
         "meta-check.\n\n"
         "Reads the results the brain already persists (does not re-run probes). "
         "Diagnose-only by default; pass --fix to run known remediations.\n\n"
-        "Exit codes: 0 healthy, 1 degraded (any warn/fail), 2 critical (a root "
-        "failed, systemic, or brain stale)."
+        "Exit codes: 0 healthy, 1 degraded (any warn/fail/stale), 2 critical (a "
+        "root failed, systemic, brain stale, or no database to read)."
     ),
 )
 @click.option("--json", "json_output", is_flag=True, help="Emit the full DoctorReport as JSON.")
@@ -233,6 +234,8 @@ def _exit_code(report: DoctorReport) -> int:
     ),
 )
 def doctor_command(json_output: bool, fix: bool) -> None:
+    import asyncpg
+
     async def _impl() -> DoctorReport:
         pool = await _make_pool()
         try:
@@ -256,9 +259,11 @@ def doctor_command(json_output: bool, fix: bool) -> None:
 
     try:
         report = _run(_impl())
-    except RuntimeError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
+    except (RuntimeError, OSError, asyncpg.PostgresError) as e:
+        # No results to read means nothing was checked, and the database is
+        # itself a root. Exit 1 would have told a script "degraded".
+        click.echo(f"Error: can't read the health results: {type(e).__name__}: {e}", err=True)
+        sys.exit(2)
 
     if json_output:
         click.echo(json.dumps(report.to_dict(), indent=2, default=str))

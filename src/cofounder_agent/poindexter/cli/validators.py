@@ -1,9 +1,8 @@
 """``poindexter validators`` -- manage the ``content_validator_rules`` table.
 
-Validators CRUD V1 (migration 0135). Each row is one fine-grained content
-rule -- ``first_person_claims``, ``unlinked_citation``, ``code_block_density``,
-etc. -- and operators flip them on/off, tune severity, override the JSON
-threshold, or scope them to specific niches at runtime.
+Each row is one content rule (``first_person_claims``, ``unlinked_citation``,
+``code_block_density``, ...) that can be turned off or limited to some niches.
+How serious a rule is, is fixed in code, and its limits are app_settings.
 
 Commands::
 
@@ -12,8 +11,6 @@ Commands::
     poindexter validators show NAME                            # full row dump
     poindexter validators enable NAME
     poindexter validators disable NAME
-    poindexter validators set-severity NAME LEVEL              # info|warning|error
-    poindexter validators set-threshold NAME KEY=VALUE [...]   # JSON-merged
     poindexter validators set-niches NAME a,b,c | --all        # scope or wide-open
 
 Mutations are persisted directly to PostgreSQL. The runtime
@@ -25,14 +22,10 @@ required.
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 from typing import Any
 
 import click
-
-_VALID_SEVERITIES = ("info", "warning", "error")
-
 
 from poindexter.cli._bootstrap import resolve_dsn as _dsn  # noqa: E402
 
@@ -66,7 +59,7 @@ def validators_group() -> None:
     help="Filter by enabled state.",
 )
 def validators_list(state: str) -> None:
-    """List every validator rule with current state, severity, and niche scope."""
+    """List every content rule, whether it is on, and for which niches."""
     async def _impl() -> list[dict[str, Any]]:
         conn = await _connect()
         try:
@@ -78,8 +71,7 @@ def validators_list(state: str) -> None:
                 where = "WHERE enabled = FALSE"
             rows = await conn.fetch(
                 f"""
-                SELECT name, enabled, severity, applies_to_niches, threshold,
-                       description
+                SELECT name, enabled, applies_to_niches, description
                   FROM content_validator_rules
                   {where}
               ORDER BY name ASC
@@ -97,11 +89,11 @@ def validators_list(state: str) -> None:
         sys.exit(1)
 
     if not rows:
-        click.echo("(no content_validator_rules rows -- run migration 0135)")
+        click.echo("(no content_validator_rules rows match)")
         return
 
     click.echo(
-        f"{'NAME':<26} {'STATE':<9} {'SEVERITY':<9} {'NICHES':<24}"
+        f"{'NAME':<26} {'STATE':<9} {'NICHES':<24}"
     )
     for r in rows:
         state_txt = "enabled" if r["enabled"] else "disabled"
@@ -116,7 +108,7 @@ def validators_list(state: str) -> None:
             niches_txt = niches_txt[:20] + "..."
         color = "green" if r["enabled"] else "yellow"
         click.secho(
-            f"{r['name']:<26} {state_txt:<9} {r['severity']:<9} {niches_txt:<24}",
+            f"{r['name']:<26} {state_txt:<9} {niches_txt:<24}",
             fg=color,
         )
 
@@ -135,7 +127,7 @@ def validators_show(name: str) -> None:
         try:
             row = await conn.fetchrow(
                 """
-                SELECT name, enabled, severity, threshold, applies_to_niches,
+                SELECT name, enabled, applies_to_niches,
                        description, created_at, updated_at
                   FROM content_validator_rules
                  WHERE name = $1
@@ -157,13 +149,13 @@ def validators_show(name: str) -> None:
         sys.exit(1)
 
     for key in (
-        "name", "enabled", "severity", "threshold", "applies_to_niches",
+        "name", "enabled", "applies_to_niches",
         "description", "created_at", "updated_at",
     ):
         val = row.get(key)
-        if isinstance(val, (dict, list)):
-            val = json.dumps(val, default=str)
-        click.echo(f"  {key:<20} {val!r}")
+        if key == "applies_to_niches":
+            val = "(all)" if val is None else ",".join(val)
+        click.echo(f"  {key:<20} {val}")
 
 
 # ---------------------------------------------------------------------------
@@ -211,116 +203,50 @@ def _set_enabled(name: str, enabled: bool) -> None:
 
 
 # ---------------------------------------------------------------------------
-# set-severity
+# set-severity / set-threshold (retired)
 # ---------------------------------------------------------------------------
 
+#: Where the numbers people reached for in ``set-threshold`` really live.
+_LIMIT_SETTINGS = {
+    "banned_transition_opener": ("banned_transition_opener_threshold",),
+    "buzzword_density": ("buzzword_density_threshold",),
+    "code_block_density": (
+        "code_density_min_blocks_per_700w",
+        "code_density_min_line_ratio_pct",
+        "code_density_long_post_floor_words",
+    ),
+    "first_person_claims": (
+        "qa_accuracy_first_person_penalty", "qa_accuracy_first_person_max_penalty",
+    ),
+    "meta_commentary": (
+        "qa_accuracy_meta_commentary_penalty", "qa_accuracy_meta_commentary_max_penalty",
+    ),
+    "unlinked_citation": ("content_validator_warning_reject_threshold",),
+}
 
-@validators_group.command("set-severity")
+
+@validators_group.command("set-severity", hidden=True)
 @click.argument("name")
-@click.argument("level", type=click.Choice(_VALID_SEVERITIES))
-def validators_set_severity(name: str, level: str) -> None:
-    """Change a rule's severity tier ('info', 'warning', 'error')."""
-    async def _impl():
-        conn = await _connect()
-        try:
-            return await conn.execute(
-                "UPDATE content_validator_rules SET severity = $2, "
-                "updated_at = NOW() WHERE name = $1",
-                name, level,
-            )
-        finally:
-            await conn.close()
-
-    try:
-        result = _run(_impl())
-    except Exception as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-
-    if result.endswith(" 0"):
-        click.echo(f"(no content_validator_rules row named {name!r})", err=True)
-        sys.exit(1)
-    click.secho(f"{name}: severity = {level}", fg="cyan")
+@click.argument("level", required=False)
+def validators_set_severity(name: str, level: str | None) -> None:
+    """Retired: a rule's severity is fixed in code, and the stored one was never read."""
+    raise click.ClickException(
+        "this never changed anything: how serious a rule is, is fixed in the code. "
+        f"To stop it, run `poindexter validators disable {name}`."
+    )
 
 
-# ---------------------------------------------------------------------------
-# set-threshold
-# ---------------------------------------------------------------------------
-
-
-@validators_group.command("set-threshold")
+@validators_group.command("set-threshold", hidden=True)
 @click.argument("name")
-@click.argument("entries", nargs=-1, required=True)
+@click.argument("entries", nargs=-1)
 def validators_set_threshold(name: str, entries: tuple[str, ...]) -> None:
-    """Update one or more keys in the rule's JSON threshold dict.
-
-    Each ENTRY is ``KEY=VALUE``. VALUE is parsed as JSON so you can
-    pass numbers, booleans, strings, or arrays without quoting weirdness:
-
-        poindexter validators set-threshold code_block_density min_blocks_per_700w=2
-        poindexter validators set-threshold first_person_claims max_penalty=4.5
-
-    Existing keys not mentioned are preserved -- this is a JSON-merge,
-    not a wholesale overwrite. To clear a key, set it to ``null``.
-    """
-    updates: dict[str, Any] = {}
-    for entry in entries:
-        if "=" not in entry:
-            click.echo(f"Error: expected KEY=VALUE, got {entry!r}", err=True)
-            sys.exit(1)
-        key, _, raw = entry.partition("=")
-        key = key.strip()
-        if not key:
-            click.echo(f"Error: empty key in {entry!r}", err=True)
-            sys.exit(1)
-        try:
-            value = json.loads(raw)
-        except json.JSONDecodeError:
-            # Bare strings round-trip as strings; the user's "abc" without
-            # quotes is the most common case.
-            value = raw
-        updates[key] = value
-
-    async def _impl():
-        conn = await _connect()
-        try:
-            row = await conn.fetchrow(
-                "SELECT threshold FROM content_validator_rules WHERE name = $1",
-                name,
-            )
-            if not row:
-                return None
-            current = row["threshold"]
-            if isinstance(current, str):
-                try:
-                    current = json.loads(current)
-                except json.JSONDecodeError:
-                    current = {}
-            current = dict(current or {})
-            for k, v in updates.items():
-                if v is None:
-                    current.pop(k, None)
-                else:
-                    current[k] = v
-            await conn.execute(
-                "UPDATE content_validator_rules SET threshold = $2::jsonb, "
-                "updated_at = NOW() WHERE name = $1",
-                name, json.dumps(current),
-            )
-            return current
-        finally:
-            await conn.close()
-
-    try:
-        merged = _run(_impl())
-    except Exception as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-
-    if merged is None:
-        click.echo(f"(no content_validator_rules row named {name!r})", err=True)
-        sys.exit(1)
-    click.secho(f"{name}: threshold = {json.dumps(merged)}", fg="cyan")
+    """Retired: a rule's limits are settings, and the stored ones were never read."""
+    keys = _LIMIT_SETTINGS.get(name)
+    where = (
+        "Use `poindexter settings set` on " + ", ".join(keys) + "."
+        if keys else f"{name!r} has no limit you can change."
+    )
+    raise click.ClickException(f"this never changed anything. {where}")
 
 
 # ---------------------------------------------------------------------------
@@ -373,17 +299,20 @@ def validators_set_niches(name: str, wide_open: bool, niches: str) -> None:
     async def _impl():
         conn = await _connect()
         try:
-            return await conn.execute(
+            known = await conn.fetch("SELECT slug FROM niches") if new_niches else []
+            unknown = set(new_niches or ()) - {r["slug"].lower() for r in known}
+            result = await conn.execute(
                 "UPDATE content_validator_rules "
                 "SET applies_to_niches = $2, updated_at = NOW() "
                 "WHERE name = $1",
                 name, new_niches,
             )
+            return result, sorted(unknown)
         finally:
             await conn.close()
 
     try:
-        result = _run(_impl())
+        result, unknown = _run(_impl())
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
@@ -391,6 +320,11 @@ def validators_set_niches(name: str, wide_open: bool, niches: str) -> None:
     if result.endswith(" 0"):
         click.echo(f"(no content_validator_rules row named {name!r})", err=True)
         sys.exit(1)
+    if unknown:
+        click.echo(
+            f"Warning: no niche called {', '.join(unknown)}. "
+            "The rule runs only for the niches you listed.", err=True,
+        )
     if new_niches is None:
         click.secho(f"{name}: applies_to_niches = (all niches)", fg="cyan")
     else:

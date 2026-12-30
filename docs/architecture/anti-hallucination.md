@@ -100,7 +100,9 @@ confirms the fact, the article passes. New products often look wrong to an old r
 
 Each rule is **critical** (the article fails) or a **warning** (points off). More than
 `content_validator_warning_reject_threshold` warnings of one kind (5) become critical.
-Turn a rule off in the `content_validator_rules` table. Settings and internals are in
+`poindexter validators list` shows every rule; `validators disable <rule>` turns one off,
+and `validators set-niches` limits it to some niches. How serious a rule is, is fixed in
+code, and its limits are settings. Settings and internals are in
 [Content validator](services/content_validator.md).
 
 | Catches                   | Critical                                                                                                 | Warning                                                                                                                                                                                    |

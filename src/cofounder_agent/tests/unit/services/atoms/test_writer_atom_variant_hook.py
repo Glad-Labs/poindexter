@@ -1,26 +1,7 @@
 """Unit tests for the Phase 1 variant hook on the writer atoms.
 
-The hook lives in two places (per the design doc's
-"scientific-method control" + "Posture: testing in production" sections):
-
-- ``services/stages/generate_content.py::_generate_via_two_pass_atom``
-  — calls ``experiment_runner.pick_variant`` for canonical_blog niches.
-- ``services/pipeline_templates/__init__.py::narrate_node`` —
-  the same hook for the dev_diary template's narrate atom.
-
-Both hooks share the same shape: pick a variant once per task at atom
-entry, stamp variant fields onto state, override model + prompt where
-the variant specifies, fall back to no-variant when nothing's running.
-
-We don't run a full LangGraph end-to-end here — that path is covered by
-the broader integration tests. We assert the hook's behavior directly
-at its function boundary by exercising ``_generate_via_two_pass_atom``
-with the writer atom stubbed, and by directly invoking
-``narrate_node`` (which is a closure inside the dev_diary factory) is
-not feasible without exposing it; instead we cover the dev_diary path
-by asserting the apply_variant_to_state helper does the right thing
-under the shapes the narrate hook will produce. End-to-end is covered
-in the integration_db tier.
+``writer_core`` calls ``experiment_runner.pick_variant`` once per canonical_blog
+task and applies the variant's ``writer_model``. No other writer picks one.
 
 Scope kept to "did the hook fire, and did the right fields land on
 state + metrics", not "did the atom produce great content" — the
@@ -399,37 +380,6 @@ async def test_variant_id_propagates_to_record_run() -> None:
     assert args[-2] == 4  # prompt version
     assert args[-3] == "atoms.two_pass_writer.revise_prompt"
     assert args[-4] == "glad-labs"  # niche_slug
-
-
-# ---------------------------------------------------------------------------
-# Test 5: rag_config shallow merge — niche default + variant overrides
-#
-# Pure helper-level test (apply_variant_to_state has its own coverage in
-# test_experiment_runner.py — this one pins the contract specifically
-# for the rag_config + writer/narrate hook collaboration).
-# ---------------------------------------------------------------------------
-
-
-async def test_rag_config_shallow_merge_via_hook_helper() -> None:
-    """When the niche default has ``snippet_limit=5`` and the variant
-    sets ``snippet_limit=10`` + ``max_tokens=4000``, the resulting
-    state['rag_config'] must be {snippet_limit:10, max_tokens:4000}
-    — variant wins on conflict, non-conflicting keys carry through."""
-    from poindexter.services.experiment_runner import apply_variant_to_state
-
-    variant = ExperimentVariant(
-        variant_id="00000000-0000-0000-0000-000000000004",
-        variant_label="rag-axis",
-        experiment_id="00000000-0000-0000-0000-00000000000c",
-        experiment_key="glad-labs/rag-tune",
-        prompt_template_key=None,
-        prompt_template_version=None,
-        writer_model=None,
-        rag_config={"snippet_limit": 10, "max_tokens": 4000},
-    )
-    state: dict[str, Any] = {"rag_config": {"snippet_limit": 5}}
-    apply_variant_to_state(state, variant)
-    assert state["rag_config"] == {"snippet_limit": 10, "max_tokens": 4000}
 
 
 # ---------------------------------------------------------------------------

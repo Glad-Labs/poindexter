@@ -235,6 +235,11 @@ async def create_experiment(
     n = await NicheService(pool).get_by_slug(niche_slug)
     if not n:
         raise ExperimentAdminError(f"unknown niche: {niche_slug}")
+    if n.default_template_slug == "dev_diary":
+        raise ExperimentAdminError(
+            f"niche {niche_slug!r} writes with the dev_diary template, which "
+            "never picks a variant; only canonical_blog's writer does"
+        )
     try:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -267,11 +272,19 @@ async def add_variant(
     ``rag_config`` is the already-parsed dict (the adapter validates the
     raw ``--rag-config`` JSON before calling). Raises
     :class:`ExperimentAdminError` for an unknown experiment, a non-draft
-    experiment, or a duplicate ``label`` within the experiment.
+    experiment, a duplicate ``label``, or a prompt / RAG override: the writer
+    applies only ``writer_model``, so such an arm would run exactly like the
+    others and the scorecard would compare nothing.
     """
     import json
 
     import asyncpg
+
+    if prompt_template_key or prompt_template_version is not None or rag_config:
+        raise ExperimentAdminError(
+            "the writer applies only a variant's writer model; a prompt or RAG "
+            "override would be stored and never used"
+        )
 
     async with pool.acquire() as conn:
         exp = await conn.fetchrow(_SELECT_EXPERIMENT_ID_STATUS_SQL, key)

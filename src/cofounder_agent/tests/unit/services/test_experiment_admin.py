@@ -64,7 +64,7 @@ def fake_pool():
 def _niche(slug: str = "glad-labs"):
     """Truthy stand-in for ``services.niche_service.Niche`` (the service only
     checks truthiness + uses the ``niche_slug`` argument, not the row)."""
-    return SimpleNamespace(id=uuid4(), slug=slug, name=slug.title(), active=True)
+    return SimpleNamespace(id=uuid4(), slug=slug, name=slug.title(), active=True, default_template_slug=None)
 
 
 # ---------------------------------------------------------------------------
@@ -400,3 +400,36 @@ class TestConcludeExperiment:
         assert "does not match" in msg.lower()
         assert "A" in msg and "B" in msg
         fake_pool["conn"].execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [
+    {"prompt_template_key": "atoms.x"}, {"prompt_template_version": 2}, {"rag_config": {"k": 1}},
+])
+async def test_a_variant_nothing_would_apply_is_refused(override):
+    """It was stored, the arm ran like the others, and the scorecard compared nothing."""
+    from unittest.mock import MagicMock
+
+    from poindexter.services.experiment_admin import ExperimentAdminError, add_variant
+
+    pool = MagicMock()
+    fields = {"prompt_template_key": None, "prompt_template_version": None, "rag_config": {}}
+    with pytest.raises(ExperimentAdminError, match="writer model"):
+        await add_variant(pool, key="k", label="B", weight=1.0, writer_model=None, **fields | override)
+    pool.acquire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_niche_whose_writer_never_picks_a_variant_is_refused():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from poindexter.services.experiment_admin import ExperimentAdminError, create_experiment
+
+    niche = SimpleNamespace(slug="dev_diary", default_template_slug="dev_diary")
+    with patch(
+        "poindexter.services.niche_service.NicheService.get_by_slug", AsyncMock(return_value=niche),
+    ), pytest.raises(ExperimentAdminError, match="never picks a variant"):
+        await create_experiment(
+            MagicMock(), key="k", niche_slug="dev_diary", description="", objective="views_7d",
+        )

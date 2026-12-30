@@ -507,3 +507,55 @@ class TestImportTelemetry:
 
         assert result["installed"] is True
         assert result["updated"] is False
+
+
+class TestShippedPacks:
+    """The pipeline's own prompts live in the shipped packs and nowhere else."""
+
+    @staticmethod
+    def _skill(name: str, key: str) -> str:
+        return (
+            f"---\nname: {name}\ndescription: d\nlicense: MIT\nmetadata:\n  category: utility\n"
+            f"  prompts:\n    - key: {key}\n---\n\n## {key}\n\n```\nhello\n```\n"
+        )
+
+    def _root(self, tmp_path):
+        root = tmp_path / "skills"
+        shipped = root / "content" / "writer" / "SKILL.md"
+        shipped.parent.mkdir(parents=True)
+        shipped.write_text(self._skill("writer", "atoms.write"), encoding="utf-8")
+        return root, shipped
+
+    @pytest.mark.unit
+    def test_the_list_matches_what_ships(self):
+        from poindexter.services import skill_importer as si
+
+        on_disk = {p.name for p in si._SKILLS_DIR.iterdir() if any(p.glob("*/SKILL.md"))}
+        assert on_disk - {"imported"} == si.SHIPPED_PACKS
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_a_shipped_skill_cannot_be_removed(self, tmp_path):
+        root, shipped = self._root(tmp_path)
+        with patch("poindexter.services.skill_importer._SKILLS_DIR", root):
+            with pytest.raises(SkillImportError, match="comes with Poindexter"):
+                await remove_skill("writer", pool=None)
+        assert shipped.exists()
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pack, key, says", [
+        ("content", "mine.go", "comes with Poindexter"),
+        ("../../elsewhere", "mine.go", "slug-safe"),
+        ("imported", "atoms.write", "redefines prompt key"),
+    ])
+    async def test_an_import_cannot_replace_a_shipped_prompt(self, tmp_path, pack, key, says):
+        root, shipped = self._root(tmp_path)
+        before = shipped.read_text(encoding="utf-8")
+        source = tmp_path / "SKILL.md"
+        source.write_text(self._skill("writer", key), encoding="utf-8")
+        with patch("poindexter.services.skill_importer._SKILLS_DIR", root):
+            with pytest.raises(SkillImportError, match=says):
+                await import_skill(str(source), pack=pack, pool=None, force=True)
+        assert shipped.read_text(encoding="utf-8") == before
+        assert list(root.rglob("SKILL.md")) == [shipped]

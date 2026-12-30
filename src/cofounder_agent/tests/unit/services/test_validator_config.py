@@ -1,7 +1,7 @@
 """Unit tests for services/validator_config.py.
 
 Validators CRUD V1 (migration 0135) helper. Covers the two public
-lookups (``is_validator_enabled`` + ``get_validator_threshold``) plus
+lookups (``is_validator_enabled``) plus
 the legacy CSV bridge for ``first_person_claims``.
 
 Tests use ``seed_cache_for_tests`` to pre-populate the rule cache
@@ -192,88 +192,3 @@ class TestLegacyFirstPersonBypass:
     def test_empty_csv_means_no_bypass(self):
         sc = _sc(qa_allow_first_person_niches="")
         assert vc.is_validator_enabled("first_person_claims", niche="dev_diary", site_config=sc) is True
-
-
-# ---------------------------------------------------------------------------
-# get_validator_threshold
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestGetValidatorThreshold:
-    def test_unknown_rule_returns_caller_default(self):
-        result = vc.get_validator_threshold(
-            "never_seen", default={"x": 1, "y": 2},
-        )
-        assert result == {"x": 1, "y": 2}
-
-    def test_unknown_rule_with_no_default_returns_empty_dict(self):
-        assert vc.get_validator_threshold("never_seen") == {}
-
-    def test_db_threshold_overrides_caller_default(self):
-        vc.seed_cache_for_tests({
-            "code_block_density": {
-                "threshold": {"min_blocks_per_700w": 2},
-            },
-        })
-        result = vc.get_validator_threshold(
-            "code_block_density",
-            default={"min_blocks_per_700w": 1, "min_line_ratio_pct": 20},
-        )
-        # min_blocks_per_700w pinned to 2 by DB, ratio falls back to default
-        assert result == {"min_blocks_per_700w": 2, "min_line_ratio_pct": 20}
-
-    def test_empty_db_threshold_uses_caller_default(self):
-        vc.seed_cache_for_tests({
-            "code_block_density": {"threshold": {}},
-        })
-        result = vc.get_validator_threshold(
-            "code_block_density",
-            default={"min_blocks_per_700w": 1},
-        )
-        assert result == {"min_blocks_per_700w": 1}
-
-
-# ---------------------------------------------------------------------------
-# get_validator_severity
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestGetValidatorSeverity:
-    def test_unknown_rule_returns_default(self):
-        assert vc.get_validator_severity("never_seen") == "warning"
-        assert vc.get_validator_severity("never_seen", default="info") == "info"
-
-    def test_db_severity_takes_priority(self):
-        vc.seed_cache_for_tests({
-            "fake_stat": {"severity": "error"},
-        })
-        assert vc.get_validator_severity("fake_stat") == "error"
-
-
-# ---------------------------------------------------------------------------
-# list_validator_rules
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestListValidatorRules:
-    def test_returns_sorted_snapshot(self):
-        vc.seed_cache_for_tests({
-            "zeta_rule": {"enabled": True},
-            "alpha_rule": {"enabled": False, "severity": "error"},
-            "mu_rule": {"enabled": True, "applies_to_niches": ["a"]},
-        })
-        rules = vc.list_validator_rules()
-        assert [r.name for r in rules] == ["alpha_rule", "mu_rule", "zeta_rule"]
-        assert rules[0].enabled is False
-        assert rules[0].severity == "error"
-        assert rules[1].applies_to_niches == ("a",)
-
-    def test_returns_seeded_rules_after_seed(self):
-        # Empty seed -> list is empty (cache loader still tries to hit DB
-        # but seed_cache_for_tests overrides it before the next call).
-        vc.seed_cache_for_tests({"only_one": {"enabled": True}})
-        rules = vc.list_validator_rules()
-        assert [r.name for r in rules] == ["only_one"]

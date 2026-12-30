@@ -119,7 +119,8 @@ have no `depends_on` and surface directly.
 - `poindexter doctor --json` → the full structured result (LLM/automation
   consumable, per `feedback_design_for_llm_consumers`).
 - **Exit codes:** `0` healthy, `1` degraded (any warn/fail, or a check whose own
-  result is stale), `2` critical (a root failed or systemic). Scriptable.
+  result is stale), `2` critical (a root failed, systemic, the brain is stale, or
+  the database can't be reached to read the results). Scriptable.
 - `poindexter doctor --fix` → for each `fail` check that has a `REMEDIATIONS`
   entry, run that action with the brain's own pieces, then re-read and report:
   `docker_utils.restart_container` for `restart_container` /

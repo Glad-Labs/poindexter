@@ -39,6 +39,10 @@ _DEFAULT_ALLOWED_LICENSES = [
 # <pkg>/skills, beside the shipped packs (poindexter#1133).
 _SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
 
+# Packs that come with Poindexter. The pipeline's own prompts live in them and
+# have no other copy, so nothing here may write to them or delete from them.
+SHIPPED_PACKS = frozenset({"chat", "community", "content", "ops", "voice"})
+
 # ---------------------------------------------------------------------------
 # Exceptions
 # ---------------------------------------------------------------------------
@@ -161,6 +165,45 @@ def _validate_body_sections(meta: dict, body: str) -> None:
             )
 
 
+def _is_shipped(skill_file: Path) -> bool:
+    return skill_file.relative_to(_skills_dir()).parts[0] in SHIPPED_PACKS
+
+
+def _validate_pack(pack: str) -> None:
+    if not _SLUG_RE.match(pack):
+        raise SkillImportError(
+            f"Pack '{pack}' is not slug-safe. Use lowercase letters, digits and hyphens."
+        )
+    if pack in SHIPPED_PACKS:
+        raise SkillImportError(
+            f"Pack '{pack}' comes with Poindexter and can't be imported into. "
+            "Leave --pack out, or name your own."
+        )
+
+
+def _validate_keys_are_new(prompts: list) -> None:
+    """Refuse a key a shipped pack defines: the last pack loaded wins, so the
+    imported prompt would silently replace the pipeline's own."""
+    from poindexter.services.skill_frontmatter import SkillFrontmatterError, parse_frontmatter
+
+    shipped: set[str] = set()
+    for skill_file in _skills_dir().glob("*/*/SKILL.md"):
+        if not _is_shipped(skill_file):
+            continue
+        try:
+            meta, _ = parse_frontmatter(skill_file.read_text(encoding="utf-8"))
+        except SkillFrontmatterError:
+            continue  # silent-ok: the prompt loader skips the same file, so it defines no key
+        for prompt in (meta.get("metadata") or {}).get("prompts") or []:
+            shipped.add(prompt.get("key"))
+    taken = sorted({p["key"] for p in prompts} & shipped)
+    if taken:
+        raise SkillImportError(
+            f"SKILL.md redefines prompt key(s) the pipeline uses: {', '.join(taken)}. "
+            "Rename them."
+        )
+
+
 def _resolve_allowed_licenses(site_config: Any | None) -> list[str]:
     """Return the list of allowed SPDX identifiers.
 
@@ -225,6 +268,8 @@ async def import_skill(
     RuntimeError
         Network or IO failure.
     """
+    _validate_pack(pack)
+
     # ------------------------------------------------------------------
     # Fetch raw content
     # ------------------------------------------------------------------
@@ -248,6 +293,7 @@ async def import_skill(
     description: str = meta.get("description", "")
     prompts: list = meta["metadata"]["prompts"]
     prompt_count = len(prompts)
+    _validate_keys_are_new(prompts)
 
     # License check
     allowed = _resolve_allowed_licenses(site_config)
@@ -364,6 +410,12 @@ async def remove_skill(name: str, *, pool: Any = None) -> dict:
     if skill_file is None:
         raise SkillImportError(
             f"Skill '{name}' is not installed (no matching SKILL.md found)."
+        )
+
+    if _is_shipped(skill_file):
+        raise SkillImportError(
+            f"Skill '{name}' comes with Poindexter and the pipeline needs it. "
+            "Only imported skills can be removed."
         )
 
     skill_dir = skill_file.parent
@@ -491,9 +543,11 @@ async def _list_from_db(pool: Any) -> list[dict]:
 
 
 def _list_from_disk() -> list[dict]:
-    """Walk skills/ and parse each SKILL.md's frontmatter."""
+    """Walk skills/ and parse the frontmatter of each imported SKILL.md."""
     results = []
     for skill_file in sorted(_skills_dir().rglob("SKILL.md")):
+        if _is_shipped(skill_file):
+            continue
         try:
             raw = skill_file.read_bytes()
             meta, _ = _parse_frontmatter(raw.decode("utf-8", errors="replace"))

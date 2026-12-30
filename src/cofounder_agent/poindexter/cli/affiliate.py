@@ -173,7 +173,8 @@ def list_cmd(show_all):
     for lk in links:
         kw = ", ".join(lk.keywords)
         platform = f" [{lk.platform}]" if lk.platform else ""
-        click.echo(f"  {lk.code:16} {kw:40}{platform} → {lk.url}")
+        off = "" if lk.active else " (off)"
+        click.echo(f"  {lk.code:16} {kw:40}{platform}{off} → {lk.url}")
 
 
 def _validate_enable_args(code, enable_all) -> None:
@@ -225,7 +226,7 @@ def _set_active_all(active: bool):
     async def _go():
         pool = await _connect()
         try:
-            targets = await list_all(pool)
+            targets = [lk for lk in await list_all(pool) if lk.active != active]
             changed = []
             for lk in targets:
                 if await set_active(pool, lk.code, active):

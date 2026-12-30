@@ -145,3 +145,17 @@ def test_the_recovery_agent_address_is_usable_from_the_host(monkeypatch):
     assert docker_utils.hostside_url("http://host.docker.internal:9841/recover") == (
         "http://host.docker.internal:9841/recover"
     )
+
+
+def test_no_database_is_critical_not_degraded():
+    """An unreachable database exited 1, which scripts read as "degraded"."""
+    from unittest.mock import AsyncMock, patch
+
+    from click.testing import CliRunner
+
+    from poindexter.cli import doctor
+
+    with patch.object(doctor, "open_cli_pool", AsyncMock(side_effect=ConnectionRefusedError("no"))):
+        result = CliRunner().invoke(doctor.doctor_command, [])
+    assert result.exit_code == 2
+    assert "can't read the health results" in result.output

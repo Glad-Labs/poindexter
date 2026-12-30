@@ -1,6 +1,7 @@
 # Phase 1 — Variant Experiments Harness (Design)
 
 **Status:** ✅ **Shipped** — operator review is complete (the decisions are resolved inline below). The Phase 1 harness is live: the `experiments` / `experiment_variants` tables (now folded into the baseline schema), `services/experiment_runner.py::pick_variant`, the writer-atom hook (`modules/content/atoms/two_pass_writer.py` + `narrate_bundle.py`), and the writer-model override fallback (poindexter#574, 2026-06-03) are all in place. Phase 2 (multi-armed-bandit allocation) remains the successor.
+**What runs today:** only the writer-model axis, and only for niches on `canonical_blog` (`writer_core.py` picks the variant). The prompt and RAG fields are columns nothing applies, so since 2026-12-30 `add-variant` refuses them, and `create` refuses a niche on the `dev_diary` template. No experiment had used either.
 **Author:** Drafted by Claude during the 2026-05-28 R&D-lab strategy session
 **Predecessor:** Phase 0 (PR #695) — observation layer + `lab_outcomes_v1` view
 **Successor:** Phase 2 — multi-armed bandit traffic allocation
@@ -184,8 +185,8 @@ CLI is the source of truth (per `feedback_cli_first`):
 ```
 poindexter experiments list
 poindexter experiments create <key> --niche=glad-labs --description="..."
-poindexter experiments add-variant <key> --label=A --prompt-template=qa.writer.long_form --prompt-version=3
-poindexter experiments add-variant <key> --label=B --prompt-template=qa.writer.long_form --prompt-version=4
+poindexter experiments add-variant <key> --label=A --writer-model=<model>
+poindexter experiments add-variant <key> --label=B --writer-model=<other model>
 poindexter experiments activate <key>
 poindexter experiments status <key>      # renders the scorecard
 poindexter experiments conclude <key> --note "B won 73% approval — promoting" --winner=B

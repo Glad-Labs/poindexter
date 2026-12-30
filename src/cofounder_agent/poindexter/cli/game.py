@@ -75,10 +75,11 @@ def _docker(*args: str) -> tuple[bool, str]:
     return True, (proc.stdout or "").strip()
 
 
-def _running_containers(names: tuple[str, ...]) -> set[str]:
+def _running_containers(names: tuple[str, ...]) -> set[str] | None:
+    """The named containers that are up, or None when docker can't be asked."""
     ok, out = _docker("ps", "--format", "{{.Names}}")
     if not ok:
-        return set()
+        return None
     live = {ln.strip() for ln in out.splitlines() if ln.strip()}
     return {n for n in names if n in live}
 
@@ -92,6 +93,8 @@ def _stop_containers(names: tuple[str, ...]) -> tuple[list[str], list[str]]:
     stopped: list[str] = []
     failed: list[str] = []
     running = _running_containers(names)
+    if running is None:
+        return [], ["docker did not answer, so nothing was stopped from here"]
     for name in names:
         if name not in running:
             continue
@@ -245,12 +248,13 @@ def game_on(hours: float | None, as_json: bool) -> None:
         click.echo(json.dumps(result, indent=2))
         return
     click.echo(f"game mode ON until {result['until']}")
-    click.echo(f"  parked   {', '.join(result['stopped']) or '(none were running)'}")
+    if result["stopped"] or not result["failed"]:
+        click.echo(f"  parked   {', '.join(result['stopped']) or '(none were running)'}")
     click.echo(f"  ollama   {result['ollama']}")
     click.echo("  paused   pipeline GPU admission + new task claims")
     if result["failed"]:
         click.echo(f"  FAILED   {'; '.join(result['failed'])}")
-        click.echo("  (brain will still hold these down; stop them by hand if needed)")
+        click.echo("  (the brain stops them within 5 minutes; or stop them by hand)")
 
 
 @game_group.command("off")
@@ -295,7 +299,8 @@ def game_status(as_json: bool) -> None:
             # means the stop did not land (no docker socket, or a manual
             # restart). Showing both stops "game mode is on" from implying
             # "the GPU is actually free".
-            payload["running_now"] = sorted(_running_containers(names))
+            running = _running_containers(names)
+            payload["running_now"] = None if running is None else sorted(running)
             payload["configured_containers"] = list(names)
             return payload
         finally:
@@ -312,7 +317,9 @@ def game_status(as_json: bool) -> None:
     click.echo(f"game mode ON until {result['until']} ({mins}m left)")
     still_up = result["running_now"]
     click.echo(f"  parked   {', '.join(result['parked_services'])}")
-    if still_up:
+    if still_up is None:
+        click.echo("  UNKNOWN  docker did not answer; can't tell if the GPU is free")
+    elif still_up:
         click.echo(f"  STILL UP {', '.join(still_up)} — GPU is not fully free")
     else:
         click.echo("  all parked containers are down")

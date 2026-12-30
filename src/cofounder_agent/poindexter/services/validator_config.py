@@ -27,19 +27,16 @@ Usage
 
 ::
 
-    from poindexter.services.validator_config import is_validator_enabled, get_validator_threshold
+    from poindexter.services.validator_config import is_validator_enabled
 
     if not is_validator_enabled("first_person_claims", niche="dev_diary"):
         return  # rule disabled in DB, or niche-scoped out
 
-    threshold = get_validator_threshold(
-        "code_block_density",
-        default={"min_blocks_per_700w": 1, "min_line_ratio_pct": 20},
-    )
+The table's ``severity`` and ``threshold`` columns change nothing: a rule's
+severity is fixed in ``content_validator`` and its limits are app_settings.
 
-Both lookups fail open — if the DB table is missing (cold-boot, fresh
-clone, migration not yet run), every rule is reported as enabled with
-the caller-provided default threshold. That preserves current behavior
+The lookup fails open — if the DB table is missing (cold-boot, fresh
+clone, migration not yet run), every rule is reported as enabled. That preserves current behavior
 and keeps the validator running until the operator's DB catches up.
 """
 
@@ -360,48 +357,8 @@ def is_validator_enabled(
     return True
 
 
-def get_validator_threshold(
-    name: str,
-    default: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Return the operator-tuned threshold dict for validator ``name``.
-
-    Falls back to ``default or {}`` when the DB row is absent or its
-    threshold column is empty. The dict keys are validator-specific —
-    each validator owns its own threshold schema (see seed defaults in
-    migration 0135).
-    """
-    rules = _get_cached_rules()
-    rule = rules.get(name)
-    if rule is None or not rule.threshold:
-        return dict(default or {})
-    # Merge so the caller's defaults are preserved for any keys the
-    # operator didn't pin in the DB row.
-    merged: dict[str, Any] = dict(default or {})
-    merged.update(rule.threshold)
-    return merged
-
-
-def get_validator_severity(name: str, default: str = "warning") -> str:
-    """Return the severity tier for validator ``name`` ('info'/'warning'/'error')."""
-    rules = _get_cached_rules()
-    rule = rules.get(name)
-    if rule is None:
-        return default
-    return rule.severity
-
-
-def list_validator_rules() -> list[_ValidatorRule]:
-    """Snapshot of every cached rule. For CLI ``poindexter validators list``."""
-    rules = _get_cached_rules()
-    return sorted(rules.values(), key=lambda r: r.name)
-
-
 __all__ = [
     "is_validator_enabled",
-    "get_validator_threshold",
-    "get_validator_severity",
-    "list_validator_rules",
     "reset_cache",
     "seed_cache_for_tests",
 ]

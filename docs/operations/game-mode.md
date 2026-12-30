@@ -109,7 +109,8 @@ game mode ON until 2026-08-10T08:17:00+00:00 (238m left)
 
 A service listed as parked but still running means the stop did not land (no
 docker socket, or a manual restart). Showing both stops "game mode is on" from
-implying "the GPU is actually free".
+implying "the GPU is actually free". When docker does not answer, the last line reads
+`UNKNOWN` instead: the command can't tell which it is.
 
 Direct check:
 

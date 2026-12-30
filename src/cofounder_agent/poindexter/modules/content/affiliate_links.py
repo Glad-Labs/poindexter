@@ -25,6 +25,7 @@ class AffiliateLink:
     url: str = ""
     display_text: str = ""
     platform: str = ""
+    active: bool = True
 
 
 def _inside_inline_code(line: str, idx: int) -> bool:
@@ -164,7 +165,7 @@ async def _fetch_links(pool: Any, *, active_only: bool) -> list[AffiliateLink]:
     where = "WHERE al.is_active = true " if active_only else ""
     rows = await pool.fetch(
         "SELECT al.code, al.url, COALESCE(al.display_text, '') AS display_text, "
-        "al.platform, "
+        "al.platform, al.is_active, "
         "COALESCE(array_agg(alk.keyword ORDER BY alk.id) "
         "  FILTER (WHERE alk.keyword IS NOT NULL), '{}') AS keywords "
         "FROM affiliate_links al "
@@ -175,7 +176,8 @@ async def _fetch_links(pool: Any, *, active_only: bool) -> list[AffiliateLink]:
     )
     return [
         AffiliateLink(code=r["code"], url=r["url"], display_text=r["display_text"],
-                      platform=r["platform"], keywords=list(r["keywords"]))
+                      platform=r["platform"], keywords=list(r["keywords"]),
+                      active=r["is_active"])
         for r in rows
     ]
 

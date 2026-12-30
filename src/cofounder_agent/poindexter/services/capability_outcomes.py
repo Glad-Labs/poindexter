@@ -121,9 +121,8 @@ async def record_run(
                         prompt_template_version = None
 
                 # Phase 1 lab harness (PR #699 + this PR): variant_id
-                # threads from the writer-atom hook (set on state at
-                # entry by ``experiment_runner.apply_variant_to_state``)
-                # through every downstream node. None when no
+                # comes from the writer's metrics (``writer_core`` picks
+                # the variant). None when no
                 # experiment was active for the niche (the common path
                 # — production behaviour unchanged when no harness is
                 # running). The FK ON DELETE SET NULL means a later

@@ -8,14 +8,13 @@ Subcommands covered:
 * ``list`` -- empty + populated, --state filter
 * ``show`` -- found + not-found
 * ``enable`` / ``disable`` -- found + not-found
-* ``set-severity`` -- happy path + bad level (click rejects)
-* ``set-threshold`` -- JSON merge + null-value-deletes + bad input
+* ``set-severity`` / ``set-threshold`` -- retired, name the replacement
 * ``set-niches`` -- list + --all + mutual-exclusion error
 """
 
 from __future__ import annotations
 
-import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -142,7 +141,6 @@ class TestValidatorsShow:
         assert result.exit_code == 0, result.output
         assert "code_block_density" in result.output
         assert "ai_ml" in result.output
-        assert "min_blocks_per_700w" in result.output
 
     def test_missing_rule_exits_nonzero(self, cli_runner):
         from poindexter.cli.validators import validators_group
@@ -185,123 +183,36 @@ class TestValidatorsEnableDisable:
 
 
 # ---------------------------------------------------------------------------
-# set-severity
+# set-severity / set-threshold (retired)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-class TestValidatorsSetSeverity:
-    def test_happy_path(self, cli_runner):
-        from poindexter.cli.validators import validators_group
-        conn = _mock_conn(execute_status="UPDATE 1")
-        with _patch_connect(conn):
-            result = cli_runner.invoke(
-                validators_group,
-                ["set-severity", "code_block_density", "error"],
-            )
-        assert result.exit_code == 0, result.output
-        assert "severity = error" in result.output
-        # SQL should pass severity as the second positional arg.
-        call = conn.execute.await_args
-        assert "severity = $2" in call.args[0]
-        assert call.args[1] == "code_block_density"
-        assert call.args[2] == "error"
+class TestRetired:
+    """Both wrote a column nothing read, and reported success."""
 
-    def test_invalid_level_rejected_by_click(self, cli_runner):
+    @pytest.mark.parametrize("args, says", [
+        (["set-severity", "fake_stat", "info"], "validators disable fake_stat"),
+        (["set-threshold", "code_block_density", "min_blocks_per_700w=2"],
+         "code_density_min_blocks_per_700w"),
+        (["set-threshold", "fake_quote", "x=1"], "no limit you can change"),
+    ])
+    def test_says_what_to_use_instead(self, cli_runner, args, says):
         from poindexter.cli.validators import validators_group
         conn = _mock_conn()
         with _patch_connect(conn):
-            result = cli_runner.invoke(
-                validators_group,
-                ["set-severity", "code_block_density", "critical"],
-            )
-        # 'critical' is not in the choice set (info|warning|error)
-        assert result.exit_code != 0
-        # Click rejected before any DB call was made.
+            result = cli_runner.invoke(validators_group, args)
+        assert result.exit_code == 1
+        assert says in result.output
         conn.execute.assert_not_awaited()
 
-    def test_missing_rule_exits_nonzero(self, cli_runner):
-        from poindexter.cli.validators import validators_group
-        conn = _mock_conn(execute_status="UPDATE 0")
-        with _patch_connect(conn):
-            result = cli_runner.invoke(
-                validators_group, ["set-severity", "ghost", "info"],
-            )
-        assert result.exit_code != 0
-
-
-# ---------------------------------------------------------------------------
-# set-threshold
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestValidatorsSetThreshold:
-    def test_merges_with_existing_threshold(self, cli_runner):
-        from poindexter.cli.validators import validators_group
-        # Existing row already has min_line_ratio_pct; we add min_blocks_per_700w.
-        existing_row = {"threshold": {"min_line_ratio_pct": 20}}
-        conn = _mock_conn(fetchrow_value=existing_row, execute_status="UPDATE 1")
-        with _patch_connect(conn):
-            result = cli_runner.invoke(
-                validators_group,
-                ["set-threshold", "code_block_density", "min_blocks_per_700w=2"],
-            )
-        assert result.exit_code == 0, result.output
-        # The merged dict should contain BOTH keys.
-        call = conn.execute.await_args
-        merged = json.loads(call.args[2])
-        assert merged == {"min_line_ratio_pct": 20, "min_blocks_per_700w": 2}
-
-    def test_null_value_deletes_key(self, cli_runner):
-        from poindexter.cli.validators import validators_group
-        existing_row = {"threshold": {"max_penalty": 3.0, "penalty_per": 1.0}}
-        conn = _mock_conn(fetchrow_value=existing_row, execute_status="UPDATE 1")
-        with _patch_connect(conn):
-            result = cli_runner.invoke(
-                validators_group,
-                ["set-threshold", "first_person_claims", "max_penalty=null"],
-            )
-        assert result.exit_code == 0, result.output
-        merged = json.loads(conn.execute.await_args.args[2])
-        assert merged == {"penalty_per": 1.0}
-
-    def test_multiple_entries_in_one_call(self, cli_runner):
-        from poindexter.cli.validators import validators_group
-        existing_row = {"threshold": {}}
-        conn = _mock_conn(fetchrow_value=existing_row, execute_status="UPDATE 1")
-        with _patch_connect(conn):
-            result = cli_runner.invoke(
-                validators_group,
-                [
-                    "set-threshold", "code_block_density",
-                    "min_blocks_per_700w=2",
-                    "min_line_ratio_pct=25",
-                ],
-            )
-        assert result.exit_code == 0, result.output
-        merged = json.loads(conn.execute.await_args.args[2])
-        assert merged == {"min_blocks_per_700w": 2, "min_line_ratio_pct": 25}
-
-    def test_bad_entry_rejected(self, cli_runner):
-        from poindexter.cli.validators import validators_group
-        conn = _mock_conn()
-        with _patch_connect(conn):
-            result = cli_runner.invoke(
-                validators_group,
-                ["set-threshold", "x", "no_equals_sign"],
-            )
-        assert result.exit_code != 0
-
-    def test_missing_rule_exits_nonzero(self, cli_runner):
-        from poindexter.cli.validators import validators_group
-        conn = _mock_conn(fetchrow_value=None)
-        with _patch_connect(conn):
-            result = cli_runner.invoke(
-                validators_group,
-                ["set-threshold", "ghost", "x=1"],
-            )
-        assert result.exit_code != 0
+    def test_every_setting_it_names_exists(self):
+        from poindexter.cli.validators import _LIMIT_SETTINGS
+        from poindexter.services import settings_defaults
+        baseline = Path(settings_defaults.__file__).parent / "migrations" / "0000_baseline.seeds.sql"
+        seeded = baseline.read_text(encoding="utf-8")
+        named = {k for keys in _LIMIT_SETTINGS.values() for k in keys}
+        assert [k for k in named if k not in settings_defaults.DEFAULTS and f"'{k}'" not in seeded] == []
 
 
 # ---------------------------------------------------------------------------
@@ -313,13 +224,15 @@ class TestValidatorsSetThreshold:
 class TestValidatorsSetNiches:
     def test_pin_to_list(self, cli_runner):
         from poindexter.cli.validators import validators_group
-        conn = _mock_conn(execute_status="UPDATE 1")
+        conn = _mock_conn(execute_status="UPDATE 1", fetch_rows=[{"slug": "dev_diary"}])
         with _patch_connect(conn):
             result = cli_runner.invoke(
                 validators_group,
                 ["set-niches", "first_person_claims", "dev_diary,gaming"],
             )
         assert result.exit_code == 0, result.output
+        # A misspelt niche would quietly stop the rule everywhere.
+        assert "no niche called gaming" in result.output
         call = conn.execute.await_args
         # niches param is the second positional after $1
         niches = call.args[2]

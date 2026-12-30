@@ -25,7 +25,6 @@ import pytest
 
 from poindexter.services.experiment_runner import (
     ExperimentVariant,
-    apply_variant_to_state,
     pick_variant,
 )
 
@@ -364,90 +363,3 @@ async def test_variant_decodes_jsonb_rag_config_string_fallback() -> None:
     variant = await pick_variant(pool, "glad-labs", task_id="task-S")
     assert variant is not None
     assert variant.rag_config == {"snippet_limit": 7}
-
-
-# ---------------------------------------------------------------------------
-# apply_variant_to_state — the shared hook helper
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestApplyVariantToState:
-    """Unit-level coverage for the helper the writer + narrate hooks use."""
-
-    def test_none_variant_is_noop(self) -> None:
-        """``None`` variant means "no experiment active" — state must be
-        returned untouched so the production path is identical."""
-        state = {"existing": "value"}
-        out = apply_variant_to_state(state, None)
-        assert out == {"existing": "value"}
-        assert "variant_id" not in out
-
-    def test_variant_id_always_set_when_present(self) -> None:
-        """Identifier fields are always set so capability_outcomes can
-        stamp them on the row even when every override is None
-        (held-constant on every axis — defensive coverage)."""
-        variant = ExperimentVariant(
-            variant_id="vid-1", variant_label="A",
-            experiment_id="eid-1", experiment_key="exp/key",
-            prompt_template_key=None,
-            prompt_template_version=None,
-            writer_model=None,
-            rag_config={},
-        )
-        state: dict[str, Any] = {}
-        apply_variant_to_state(state, variant)
-        assert state["variant_id"] == "vid-1"
-        assert state["variant_label"] == "A"
-        assert state["experiment_id"] == "eid-1"
-        assert state["experiment_key"] == "exp/key"
-        # No override fields applied → they're absent from state.
-        assert "writer_model" not in state
-        assert "prompt_template_key" not in state
-
-    def test_writer_model_override_applied(self) -> None:
-        variant = ExperimentVariant(
-            variant_id="vid-2", variant_label="model-axis",
-            experiment_id="eid-2", experiment_key="exp/model",
-            prompt_template_key=None,
-            prompt_template_version=None,
-            writer_model="qwen3.6:latest",
-            rag_config={},
-        )
-        state: dict[str, Any] = {}
-        apply_variant_to_state(state, variant)
-        assert state["writer_model"] == "qwen3.6:latest"
-
-    def test_rag_config_shallow_merge_variant_wins(self) -> None:
-        """Variant config values win on key conflict; non-conflicting
-        keys from the niche default carry through unchanged."""
-        variant = ExperimentVariant(
-            variant_id="vid-3", variant_label="rag-axis",
-            experiment_id="eid-3", experiment_key="exp/rag",
-            prompt_template_key=None,
-            prompt_template_version=None,
-            writer_model=None,
-            rag_config={"snippet_limit": 10, "max_tokens": 4000},
-        )
-        state: dict[str, Any] = {"rag_config": {"snippet_limit": 5}}
-        apply_variant_to_state(state, variant)
-        assert state["rag_config"] == {"snippet_limit": 10, "max_tokens": 4000}
-
-    def test_rag_config_empty_inherits_niche_default(self) -> None:
-        """``{}`` on the variant = "inherit niche default" — state's
-        existing ``rag_config`` (if any) must NOT be replaced."""
-        variant = ExperimentVariant(
-            variant_id="vid-4", variant_label="prompt-axis",
-            experiment_id="eid-4", experiment_key="exp/prompt",
-            prompt_template_key="atoms.x.v2",
-            prompt_template_version=2,
-            writer_model=None,
-            rag_config={},
-        )
-        state: dict[str, Any] = {"rag_config": {"snippet_limit": 5}}
-        apply_variant_to_state(state, variant)
-        # No mutation to rag_config.
-        assert state["rag_config"] == {"snippet_limit": 5}
-        # Prompt overrides DID apply (those are non-None).
-        assert state["prompt_template_key"] == "atoms.x.v2"
-        assert state["prompt_template_version"] == 2

@@ -236,6 +236,8 @@ def profiles_import_csv(csv_path, force):
         f"\n{len(report.created)} created, {len(report.updated)} updated, "
         f"{len(report.skipped)} skipped, {len(report.errors)} errors."
     )
+    if report.errors:
+        raise SystemExit(1)
 
 
 @profiles_group.command(name="export-csv")

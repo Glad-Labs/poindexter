@@ -549,7 +549,7 @@ class TestConclude:
         assert result.exit_code == 0, result.output
         assert "qa.writer.long_form" in result.output
         assert "v4" in result.output
-        assert "langfuse" in result.output.lower()
+        assert "SKILL.md" in result.output
 
     def test_unknown_experiment(self, runner, fake_asyncpg):
         fake_asyncpg["conn"].fetchrow = AsyncMock(return_value=None)

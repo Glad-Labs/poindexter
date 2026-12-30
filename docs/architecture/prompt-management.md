@@ -151,6 +151,8 @@ The packs live _inside_ the package (`poindexter/skills/`), so an installed whee
 
 One parser reads `SKILL.md` everywhere: `services/skill_frontmatter.py` (`parse_frontmatter` + `extract_section`), shared by both the runtime loader (`_initialize_skills`) and the importer (`poindexter skills import`). It anchors the closing `---` to the start of a line, so a `---` inside a quoted frontmatter value — or a thematic break in the body — is never mistaken for the delimiter. (The two paths previously used different parsers; a pack could import clean and then fail to load.)
 
+An import can't touch the shipped packs (`chat`, `community`, `content`, `ops`, `voice`): it is refused if it names one or redefines a key one of them defines, because the last pack loaded wins and the imported prompt would replace the pipeline's own. `poindexter skills remove` refuses a shipped skill for the same reason.
+
 `poindexter skills import` **fails loud** (per `feedback_no_silent_defaults.md`) when a declared key has no resolvable `## <key>` section — it runs the same `extract_section` the loader uses, so a pack that imports clean is guaranteed to resolve every key it advertises. The check runs before anything is written to disk or recorded in `skill_catalog`.
 
 ## Langfuse as a read-only mirror

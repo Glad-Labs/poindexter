@@ -1,9 +1,14 @@
 """Guards that the `poindexter affiliate` group is registered + wired."""
 
+from unittest.mock import AsyncMock, patch
+
 import click
 import pytest
+from click.testing import CliRunner
 
+from poindexter.cli.affiliate import affiliate_group
 from poindexter.cli.app import main
+from poindexter.modules.content.affiliate_links import AffiliateLink
 
 
 def test_affiliate_group_registered():
@@ -100,3 +105,21 @@ def test_import_csv_has_force_flag():
 
     force_param = next(p for p in import_csv_cmd.params if p.name == "force")
     assert force_param.is_flag is True
+
+
+def test_enable_all_leaves_links_that_are_already_on():
+    """It reported every link as enabled, including the ones it did not change."""
+    links = [AffiliateLink(code="on"), AffiliateLink(code="off", active=False)]
+    set_active = AsyncMock(return_value=True)
+    with (
+        patch("poindexter.cli.affiliate._connect", AsyncMock(return_value=object())),
+        patch("poindexter.cli.affiliate.close_cli_pool", AsyncMock()),
+        patch("poindexter.cli.affiliate._republish", AsyncMock()),
+        patch("poindexter.modules.content.affiliate_links.list_all", AsyncMock(return_value=links)),
+        patch("poindexter.modules.content.affiliate_links.set_active", set_active),
+    ):
+        listed = CliRunner().invoke(affiliate_group, ["list", "--all"])
+        enabled = CliRunner().invoke(affiliate_group, ["enable", "--all"])
+    assert listed.output.count("(off)") == 1
+    assert "Enabled 1 link(s): off" in enabled.output
+    assert [c.args[1] for c in set_active.await_args_list] == ["off"]

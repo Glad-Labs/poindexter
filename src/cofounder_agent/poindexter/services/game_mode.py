@@ -241,7 +241,7 @@ async def enable(
     if hours > MAX_HOURS:
         raise ValueError(
             f"game mode duration {hours}h exceeds the {MAX_HOURS}h ceiling; "
-            "re-run closer to the time or raise game_mode_default_hours"
+            "run it again before the window ends"
         )
 
     moment = now or datetime.now(UTC)
@@ -262,6 +262,7 @@ async def enable(
         active=True,
         until=until,
         parked_services=services,
+        parked_containers=container_names(site_config),
         seconds_remaining=int((until - moment).total_seconds()),
     )
 

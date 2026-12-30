@@ -446,11 +446,9 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     # paid writer when pipeline_writer_model is pinned to a cloud model for a
     # blog-writer experiment (the 2026-07-07 Sonnet-canary billed this atom).
     #
-    # Phase 1 lab harness — when an experiment assigned a model-axis variant,
-    # ``experiment_runner.apply_variant_to_state`` stamps ``writer_model`` onto
-    # state. The resolver honors that explicit string verbatim (``ollama/``
-    # prefix stripped, no app_settings hit) so a deliberate dev-diary-on-cloud
-    # experiment still works; None = the local writer-grade default.
+    # A ``writer_model`` on state is honored verbatim (``ollama/`` prefix
+    # stripped, no app_settings hit); None = the local writer-grade default.
+    # Experiments do not set it: only canonical_blog's writer picks a variant.
     from poindexter.services.llm_text import resolve_local_writer_model
     site_config = state.get("site_config")
     model_override = state.get("writer_model")

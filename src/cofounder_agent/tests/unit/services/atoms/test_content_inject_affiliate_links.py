@@ -43,7 +43,7 @@ async def test_noop_when_disabled():
 
 async def test_injects_when_enabled():
     rows = [{"code": "mercury", "url": "https://x", "display_text": "Mercury",
-             "platform": "", "keywords": ["Mercury"]}]
+             "platform": "", "is_active": True, "keywords": ["Mercury"]}]
     state = {"content": "We use Mercury for banking.", "site_config": _Cfg(),
              "database_service": _db(rows)}
     out = await atom.run(state)
@@ -67,8 +67,8 @@ async def test_computes_last_used_when_two_or_more_active_links():
     since a shared "Corsair" keyword with an empty last_used dict produces
     output indistinguishable from a correctly-populated one for this pair."""
     rows = [
-        {"code": "a", "url": "https://x", "display_text": "A", "platform": "", "keywords": ["Corsair"]},
-        {"code": "b", "url": "https://y", "display_text": "B", "platform": "", "keywords": ["Corsair"]},
+        {"code": "a", "url": "https://x", "display_text": "A", "platform": "", "is_active": True, "keywords": ["Corsair"]},
+        {"code": "b", "url": "https://y", "display_text": "B", "platform": "", "is_active": True, "keywords": ["Corsair"]},
     ]
     calls: list[str] = []
 
@@ -89,7 +89,7 @@ async def test_computes_last_used_when_two_or_more_active_links():
 
 async def test_skips_last_used_query_for_single_active_link():
     rows = [{"code": "mercury", "url": "https://x", "display_text": "Mercury",
-             "platform": "", "keywords": ["Mercury"]}]
+             "platform": "", "is_active": True, "keywords": ["Mercury"]}]
 
     class _NoLastUsedPool:
         async def fetch(self, sql, *a, **k):

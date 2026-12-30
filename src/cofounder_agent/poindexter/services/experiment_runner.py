@@ -43,9 +43,9 @@ on the harness):
 Public surface:
 
 - :class:`ExperimentVariant` — frozen dataclass returned by
-  :func:`pick_variant`. The writer-atom hook copies the override
-  fields onto LangGraph state (only when non-None, preserving the
-  scientific-method "one axis at a time" control).
+  :func:`pick_variant`. The writer applies
+  ``writer_model``; the prompt and RAG fields are stored but not applied, so
+  ``experiment_admin.add_variant`` refuses them.
 - :func:`pick_variant` — async; returns ``None`` when no experiment is
   active or anything fails.
 
@@ -347,63 +347,7 @@ async def pick_variant(
     return variant
 
 
-def apply_variant_to_state(
-    state: dict[str, Any], variant: ExperimentVariant | None,
-) -> dict[str, Any]:
-    """Stamp variant fields onto LangGraph state in place.
-
-    Shared helper so the writer-atom hook and the narrate-bundle hook
-    apply variant overrides identically — keeping the
-    one-axis-at-a-time discipline (per the design doc's
-    scientific-method control section) in one place.
-
-    Semantics:
-
-    - ``variant_id`` / ``variant_label`` / ``experiment_id`` /
-      ``experiment_key`` are always set when a variant is provided.
-      Downstream observability (capability_outcomes, audit_log) reads
-      these and stamps the variant on per-node telemetry rows.
-    - Override knobs (``prompt_template_key``, ``prompt_template_version``,
-      ``writer_model``) are applied ONLY when the variant explicitly
-      sets them (non-None). A ``None`` field means "inherit niche
-      default" — preserving the scientific-method "one axis at a time"
-      rule.
-    - ``rag_config`` shallow-merges INTO any existing ``state["rag_config"]``
-      with variant values winning on key conflict. ``{}`` means inherit
-      the niche default unchanged.
-
-    No-op when ``variant`` is ``None`` — the production path stays
-    identical to before this hook landed.
-
-    Returns the mutated ``state`` dict so calls can chain.
-    """
-    if variant is None:
-        return state
-    state["variant_id"] = variant.variant_id
-    state["variant_label"] = variant.variant_label
-    state["experiment_id"] = variant.experiment_id
-    state["experiment_key"] = variant.experiment_key
-    if variant.prompt_template_key is not None:
-        state["prompt_template_key"] = variant.prompt_template_key
-    if variant.prompt_template_version is not None:
-        state["prompt_template_version"] = variant.prompt_template_version
-    if variant.writer_model is not None:
-        state["writer_model"] = variant.writer_model
-    if variant.rag_config:
-        # Shallow merge — variant config wins on key conflict so a
-        # variant testing snippet_limit=10 overrides the niche default
-        # of 5 while leaving every other rag_config key unchanged.
-        merged: dict[str, Any] = {}
-        existing = state.get("rag_config")
-        if isinstance(existing, dict):
-            merged.update(existing)
-        merged.update(variant.rag_config)
-        state["rag_config"] = merged
-    return state
-
-
 __all__ = [
     "ExperimentVariant",
-    "apply_variant_to_state",
     "pick_variant",
 ]

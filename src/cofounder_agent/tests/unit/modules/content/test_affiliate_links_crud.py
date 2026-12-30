@@ -129,7 +129,7 @@ class _ListPool:
 async def test_list_active_aggregates_keywords_and_platform():
     pool = _ListPool([{
         "code": "mercury", "url": "https://x", "display_text": "Mercury",
-        "platform": "direct", "keywords": ["Mercury", "Mercury Bank"],
+        "platform": "direct", "is_active": True, "keywords": ["Mercury", "Mercury Bank"],
     }])
     links = await list_active(pool)
     assert "affiliate_link_keywords" in pool.fetch_sql
@@ -143,7 +143,8 @@ async def test_list_active_aggregates_keywords_and_platform():
 async def test_list_all_has_no_active_filter():
     pool = _ListPool([])
     assert await list_all(pool) == []
-    assert "is_active" not in pool.fetch_sql
+    assert "WHERE" not in pool.fetch_sql.split("FILTER", 1)[0]
+    assert "is_active = true" not in pool.fetch_sql
 
 
 async def test_set_active_returns_true_on_match():
