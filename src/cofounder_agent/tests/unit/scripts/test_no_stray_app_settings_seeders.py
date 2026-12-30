@@ -12,7 +12,7 @@ A shell or SQL script that creates or seeds the table is a fourth copy that no
 lint reads. Two sat in the repo until 2026-09-28. An orphaned SQL seed script
 had no caller and shipped to the public mirror, and it held the 8-column table
 the brain's own DDL was copied from, so the worker's baseline crashed on a
-compose-first install (poindexter#1097). ``scripts/bootstrap.sh`` seeded 32 rows
+compose-first install (poindexter#1097). The old bootstrap script seeded 32 rows
 through ``psql`` before any worker or brain existed. Because the first writer
 wins, its values shadowed the reference seeds: ``api_base_url`` pointed at port
 8000 (the API is on 8002), the writer and critic models were not the reference
@@ -101,13 +101,13 @@ def test_the_rule_flags_a_stray_copy_and_spares_the_sanctioned_homes():
         {BASELINE_SCHEMA, BRAIN_SEED_LOADER, f"{TESTS}integration/conftest.py"},
         {BASELINE_SEEDS, f"{TESTS}integration_db/test_x.py"},
     ) == []
-    # The two files this guard was written for.
+    # A stray SQL copy and a stray shell copy, the two this guard was written for.
     found = violations(
-        {"scripts/seed-defaults.sql", "scripts/bootstrap.sh"},
-        {"scripts/seed-defaults.sql", "scripts/bootstrap.sh"},
+        {"scripts/seed-defaults.sql", "scripts/seed-settings.sh"},
+        {"scripts/seed-defaults.sql", "scripts/seed-settings.sh"},
     )
     assert len(found) == 4
-    assert all(p in "\n".join(found) for p in ("scripts/seed-defaults.sql", "scripts/bootstrap.sh"))
+    assert all(p in "\n".join(found) for p in ("scripts/seed-defaults.sql", "scripts/seed-settings.sh"))
     # Python inserts settings legitimately; a Python file may not create the table.
     assert violations(set(), {"src/cofounder_agent/poindexter/services/settings_service.py"}) == []
     assert violations({"src/cofounder_agent/poindexter/cli/setup.py"}, set()) != []

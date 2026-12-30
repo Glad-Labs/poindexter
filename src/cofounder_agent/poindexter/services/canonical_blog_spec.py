@@ -21,8 +21,7 @@ atom chains (#362):
   content.compile_meta → content.persist_task →
   content.record_pipeline_version → content.evaluate_auto_publish
 
-The dev_diary template (4-node TEMPLATES factory) still uses
-``stage.finalize_task`` directly and is unaffected.
+dev_diary has its own spec (``dev_diary_spec.py``) and shares these atoms.
 
 The qa.* rail block and seo.* atom chain are unchanged from #355 except:
 

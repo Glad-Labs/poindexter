@@ -279,8 +279,8 @@ llama-index-embeddings-ollama = { version = "^0.11.0", optional = true }
 # only main-path puller of torch, which is pinned to the CUDA-only
 # pytorch-cu128 source. Gating it behind the `rerank` extra lets CI's
 # default install skip the ~2.5GB cu128 wheel on GPU-less runners. The
-# worker + OSS standalone images opt back in via --extras rerank; host
-# dev via bootstrap.sh. See docs/superpowers/specs/2026-06-23-ci-rerank-extra-design.md.
+# worker + OSS standalone images opt back in via --extras rerank, and so
+# can a host dev env. See docs/superpowers/specs/2026-06-23-ci-rerank-extra-design.md.
 # Import-guarded on every poetry.lock change by .github/workflows/rerank-import-guard.yml
 # (the real `from sentence_transformers import CrossEncoder` that rag_engine uses),
 # so a version-skew re-lock fails loud at PR time instead of silently degrading

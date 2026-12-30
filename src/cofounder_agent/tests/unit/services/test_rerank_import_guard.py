@@ -24,7 +24,7 @@ which would swallow the exact failure. Instead we gate on whether the
 package is installed, even when importing it would raise on a transitive
 conflict. That lets us distinguish "extra genuinely absent" (skip) from
 "extra installed but its import is broken" (hard FAIL). So the guard runs and
-fails loud wherever ``--extras rerank`` is installed — host dev (bootstrap.sh),
+fails loud wherever ``--extras rerank`` is installed — a host dev env,
 the worker image build (mirror of ``src/cofounder_agent/Dockerfile:73``), and
 the ``.github/workflows/rerank-import-guard.yml`` CI job on dependency changes.
 """

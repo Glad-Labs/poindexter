@@ -1,23 +1,27 @@
-# Poindexter Worker (Backend)
+# Poindexter backend
 
-FastAPI orchestrator for the Poindexter AI content pipeline. Coordinates specialized agents through a model router with task management, QA gates, and real-time monitoring.
+The FastAPI worker, the content pipeline and everything behind them. The code
+lives in the [`poindexter`](poindexter/README.md) package, which is also what
+`pip install poindexter` ships. The files beside it (`main.py`, `middleware/`,
+`tests/`, `console/`) belong to the worker checkout.
 
-**Version:** 0.85.0
-**Runtime:** Python 3.13+ with FastAPI
-**Port:** 8002
-**Database:** PostgreSQL via asyncpg (raw SQL, no ORM)
-**Dependencies:** Poetry (`pyproject.toml`)
+- **Runtime:** Python 3.13, FastAPI, asyncpg (raw SQL, no ORM)
+- **Port:** 8002
+- **Database:** PostgreSQL with pgvector
 
-## Quick Start
+## Run it
 
-Recommended: run via Docker Compose from the repo root.
+From the repo root, with Docker:
 
 ```bash
-# From repo root
-docker compose -f docker-compose.local.yml up -d worker
+poindexter setup --auto
+bash scripts/start-stack.sh up -d
 ```
 
-For local Python development (requires Postgres running on port 5433):
+The [local development guide](../../docs/operations/local-development-setup.md)
+covers the full setup, including models.
+
+For Python development against a running Postgres:
 
 ```bash
 cd src/cofounder_agent
@@ -25,76 +29,76 @@ poetry install --extras "pipeline qa rag"
 poetry run uvicorn main:app --reload --port 8002
 ```
 
-> The cross-encoder reranker (`sentence-transformers` + `torch`, a CPU wheel) is
-> an opt-in `rerank` extra. With the lean `poetry install` above the reranker
-> degrades to passthrough; to run it locally use `poetry install --extras rerank`
-> (or `pip install -e "src/cofounder_agent[rerank]"`). The reranker runs on CPU
-> (#1882); the CUDA torch that drives the image-gen server lives in the image-gen-server container.
+The cross-encoder reranker (`sentence-transformers` and `torch`) is a separate
+`rerank` extra. Without it, search results keep their original order.
 
-Requires `~/.poindexter/bootstrap.toml` with `database_url` (created by `poindexter setup`). Ollama is the default LLM provider — no cloud API keys required. All other config lives in the `app_settings` DB table.
+The backend reads one file, `~/.poindexter/bootstrap.toml`, written by
+`poindexter setup`. Everything else is a row in the `app_settings` table; see
+the [settings reference](../../docs/reference/app-settings.md). The seeded
+defaults use local models through Ollama, so no cloud API key is needed.
 
-## Directory Structure
+## Layout
 
-```
+```text
 src/cofounder_agent/
-├── main.py                    # FastAPI app entry point
-├── config/                    # Configuration loading
-├── routes/                    # 20 REST endpoint modules
-├── services/                  # ~291 substantive service modules
-│   ├── database_service.py    # Coordinates 5 DB domain modules
-│   ├── llm_providers/         # LLMProvider plugins (LiteLLM primary, OpenAI-compat, Ollama-native)
-│   │   ├── litellm_provider.py    # PRIMARY LLM router as of 2026-05-16
-│   │   └── dispatcher.py          # `dispatch_complete` — every LLM call routes through this
-│   ├── prompt_manager.py      # UnifiedPromptManager — Langfuse → YAML resolution
-│   ├── template_runner.py     # LangGraph-backed pipeline orchestrator (PRIMARY path)
-│   ├── pipeline_templates/    # canonical_blog + dev_diary template definitions
-│   ├── flows/                 # Prefect flows — content_generation.py is the sole dispatcher
-│   ├── stages/                # stage.* node implementations (verify_task, self_review, etc.)
-│   ├── capability_registry.py # Intent-based task routing
-│   └── migrations/            # Python migration modules (raw SQL inside)
-├── modules/                   # Module v1 business modules (content, finance)
-│   └── content/atoms/         # qa.* + seo.* + content.* atom implementations (graph_def nodes)
-├── schemas/                   # Pydantic model files
-├── middleware/                # 5 middleware modules (auth, validation, etc.)
-├── utils/                     # 20 utility modules
-└── tests/                     # pytest suite
-    └── unit/                  # 11,440+ unit tests
+├── main.py              # FastAPI app entry point
+├── middleware/          # auth, input validation, request ids, metrics
+├── console/             # operator console, served at /console/
+├── tests/               # unit, integration, integration_db
+└── poindexter/          # the package
+    ├── services/        # the service layer: every adapter calls this
+    │   ├── flows/       # the Prefect flow that claims and runs tasks
+    │   ├── llm_providers/
+    │   ├── jobs/        # scheduled jobs
+    │   └── migrations/
+    ├── modules/         # business modules; content/ holds the pipeline steps
+    ├── plugins/         # plugin protocols and registry
+    ├── skills/          # prompts, as SKILL.md packs
+    ├── routes/          # HTTP API
+    ├── cli/             # the `poindexter` command
+    └── brain/           # watchdog daemon, runs on its own
 ```
 
-## Key Architecture
+## How it fits together
 
-**LLM Router** (`services/llm_providers/litellm_provider.py` via `services/llm_providers/dispatcher.py`): LiteLLM-backed `LLMProvider` plugin is the primary router as of 2026-05-16. Operators tune per-tier model via `app_settings.cost_tier.<tier>.model` rows. Callers do `await resolve_tier_model(pool, "standard")` then `await dispatch_complete(pool=pool, messages=..., tier="standard")`. The hand-rolled `model_router.py` / `usage_tracker.py` / `model_constants.py` trio was deleted in Phase 2 cleanup (2026-05-08).
+**Tasks.** Prefect runs `content_generation_flow`
+(`services/flows/content_generation.py`), which claims a pending
+`pipeline_tasks` row and hands it to `TemplateRunner`.
 
-**Prompt Manager** (`services/prompt_manager.py`): `UnifiedPromptManager` — Langfuse-first, then DB overrides, then YAML defaults. Operator edits land in the Langfuse UI; takes effect on next `get_prompt` call (60s SDK cache). Activate via the three `langfuse_*` settings in `app_settings`.
+**The pipeline is data.** `TemplateRunner` compiles a graph stored in the
+`pipeline_templates` table. `services/canonical_blog_spec.py` is the source for
+the blog graph and the place to read its current steps: write, illustrate, check,
+add SEO data, prepare media, finalize. The steps themselves are atoms in
+`modules/content/atoms/` and stages in `modules/content/stages/`.
 
-**Database** (`services/database_service.py`): asyncpg connection pool with 5 domain modules (Users, Tasks, Content, Admin, WritingStyle). All queries are raw SQL. Migrations in `services/migrations/`.
+**Models.** Model calls go through `dispatch_complete`
+(`services/llm_providers/dispatcher.py`), which routes them with LiteLLM and logs
+the cost. Each step names its model in its own `*_model` setting. See
+[cost-tier routing](../../docs/architecture/cost-tier-routing.md).
 
-**Content Pipeline**: The `canonical_blog` graph (38 nodes — 11 `stage.*` + 12 `content.*` + 12 `qa.*` + 1 `qa.rewrite` + 1 `seo.*` + 1 `atoms.approval_gate`) is stored as a DB `graph_def` (`services/canonical_blog_spec.py`), compiled by `services/pipeline_architect.py::build_graph_from_spec`, and orchestrated by `TemplateRunner`. Dispatch happens via the Prefect `content_generation_flow`.
+**Prompts.** `services/prompt_manager.py` loads them from the packs in
+`poindexter/skills/`. Change a prompt by editing its `SKILL.md`; Langfuse holds
+a read-only copy.
 
-**Gate History** (`pipeline_gate_history` table): Typed history of HITL gate approvals + regen retries (poindexter#366 phase 1 — replaces the dropped `pipeline_events` event-bus table). Approval service writes; `atoms.approval_gate` + `rejection_handlers` read.
+**Approval.** A finished draft waits for a person unless a niche has opted in to
+auto-publishing. See
+[anti-hallucination](../../docs/architecture/anti-hallucination.md) for the
+checks a draft goes through first.
 
 ## API
 
-20 route modules at `/api/*`. OpenAPI docs at `/api/openapi.json` when running.
+Outside production mode, `/api/docs` lists every endpoint. Most need a token:
+register a client with `poindexter auth register-client`, then exchange its credentials at
+`POST /token`. `/api/health` is open.
 
-Key endpoint groups: `/api/tasks`, `/api/posts`, `/api/analytics`, `/api/metrics`, `/api/settings`, `/api/topics`, `/api/video`, `/api/podcast`, `/api/newsletter`, `/api/webhooks`.
-
-Most endpoints require a JWT minted via OAuth 2.1 client-credentials (`POST /token`). Public endpoints: `/api/health`, `/api/docs`, `/api/openapi.json`.
-
-## Testing
+## Tests
 
 ```bash
-poetry run pytest tests/unit/ -v           # All unit tests
-poetry run pytest tests/unit/ -m unit -x   # Unit only, stop on first failure
-poetry run pytest tests/unit/routes/test_task_routes.py -v  # Single file
+poetry run pytest tests/unit/ -q
+poetry run pytest tests/unit/routes/test_task_routes.py -q
+poetry run pytest tests/integration_db/ -q   # creates and drops its own database
 ```
 
-Markers: `unit`, `integration`, `api`, `e2e`, `performance`, `slow`, `voice`, `websocket`.
-
-## Configuration
-
-Bootstrap config loaded from `~/.poindexter/bootstrap.toml` (created by `poindexter setup`). Runtime config from `app_settings` DB table (~1,090 keys, 68 secret).
-
-- `database_url` — in bootstrap.toml (the only disk-based config)
-- **Auth: OAuth 2.1 client-credentials only** (Phase 3 #249). The static-Bearer `api_token` fallback was removed. `bootstrap.toml` holds the OAuth signing key; each consumer registers an `oauth_clients` row (`poindexter setup` provisions the initial CLI client; others via `poindexter auth migrate-*`) and mints a JWT through `POST /token`.
-- Everything else — in app_settings via the settings API
+[Migrations](../../docs/operations/migrations.md) ·
+[Extending Poindexter](../../docs/operations/extending-poindexter.md) ·
+[Troubleshooting](../../docs/operations/troubleshooting.md)
