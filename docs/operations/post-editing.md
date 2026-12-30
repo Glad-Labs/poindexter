@@ -15,13 +15,13 @@ the REST API are parity wrappers over the same routes.
 > promotion to `published` only flips the row's status, and the site serves
 > `posts`. So what matters is whether an edit reaches that row.
 >
-> | Edit                                          | Writes                                                                                                                                                                                     | Once the task is **approved or published**                                                                                    |
-> | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-> | `edit-body`, `add-image`, `--which inline:N`  | `pipeline_versions.content`                                                                                                                                                                | Reports success, changes **nothing the post shows** — unapprove first (`poindexter tasks unapprove`) to edit an approved post |
-> | `--which featured` (replace / regen / remove) | `pipeline_versions.featured_image_url`, then the task's `posts` row whenever one exists (`featured_image_url` **and** `cover_image_url`), then a static-export rebuild if that row is live | **Works** — see [Featured-image edits after approval](#featured-image-edits-after-approval)                                   |
-> | `retitle`                                     | `pipeline_versions.title` + live social-draft URLs                                                                                                                                         | **Refused** — `awaiting_approval` only                                                                                        |
-> | `set-excerpt`                                 | `pipeline_versions.excerpt` (through the task update path)                                                                                                                                 | Reports success with a `⚠` naming the `posts` row — the post keeps the excerpt it was staged with                             |
-> | `rebuild-images`                              | enqueues an `image_rebuild` task                                                                                                                                                           | **Refused** — hard-fails unless the task is `awaiting_approval`                                                               |
+> | Edit                                          | Writes                                                                                                                                                                                | Once the task is **approved or published**                                                                                    |
+> | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+> | `edit-body`, `add-image`, `--which inline:N`  | `pipeline_versions.content`                                                                                                                                                           | Reports success, changes **nothing the post shows** — unapprove first (`poindexter tasks unapprove`) to edit an approved post |
+> | `--which featured` (replace / regen / remove) | `pipeline_versions.featured_image_url`, then the task's `posts` row whenever one exists (`featured_image_url` **and** `cover_image_url`), then the live page if that row is published | **Works** — see [Featured-image edits after approval](#featured-image-edits-after-approval)                                   |
+> | `retitle`                                     | `pipeline_versions.title` + live social-draft URLs                                                                                                                                    | **Refused** — `awaiting_approval` only                                                                                        |
+> | `set-excerpt`                                 | `pipeline_versions.excerpt` (through the task update path)                                                                                                                            | Reports success with a `⚠` naming the `posts` row — the post keeps the excerpt it was staged with                             |
+> | `rebuild-images`                              | enqueues an `image_rebuild` task                                                                                                                                                      | **Refused** — hard-fails unless the task is `awaiting_approval`                                                               |
 >
 > Editing an already-published post's **body** is still out of scope — that needs
 > an H1-title re-derivation, a static-export rebuild, and tag revalidation
@@ -40,8 +40,10 @@ moves `cover_image_url` with `featured_image_url`:
   rebuilt, because nothing is live yet. Until 2026-09-28 this state was
   skipped: the edit reported success and the post went live with the image it
   was staged with (poindexter#1103).
-- **Published post**: the row takes the new image and `export_full_rebuild`
-  runs; the command reports the rebuild as a `⚠` line.
+- **Published post**: the row takes the new image, the post is exported again
+  with the listings, feed and sitemap, and its page is refreshed. The command
+  reports it as a `⚠` line: `live post updated and its page refreshed`. If only
+  the refresh fails it says so, and the page picks the image up within an hour.
 - **Draft** (no `posts` row yet): only the draft store changes. Approval copies
   it across.
 
@@ -51,30 +53,16 @@ and readers fall back from one to the other: the static export serves
 `postFeaturedImage` (`lib/posts.ts`) and the post page's OG image. Clearing only
 `featured_image_url` used to put a removed hero straight back on the live site.
 
-On a published post the command then refreshes the live page, and says so:
-`static export rebuilt and the live page refreshed`. If the refresh fails it says
-that instead, and the page picks the new image up within an hour by itself. Before
-2026-12-26 it never asked for the refresh.
+How long each command waits for the worker is a setting:
 
-One caveat on a published post:
+| Command                         | Setting                              | Default | Covers                                |
+| ------------------------------- | ------------------------------------ | ------- | ------------------------------------- |
+| `replace-image`, `remove-image` | `post_edit_image_timeout_s`          | 300s    | updating a live post                  |
+| `regen-image`, `add-image`      | `post_edit_regen_image_timeout_s`    | 300s    | generating the image, then the same   |
+| `rebuild-images`                | `post_edit_rebuild_images_timeout_s` | 600s    | re-planning every image (drafts only) |
 
-- **The call may time out client-side and still have worked.** The rebuild
-  re-uploads every published post's JSON _sequentially_, so the wait scales
-  with the corpus rather than with the edit: measured **43.4s at 164 published
-  posts** (~265ms each) on 2026-07-31 — well past the 30s these commands used
-  to be pinned to. Every edit command now reads its own CLI timeout from
-  `app_settings`:
-
-  | Command                         | Setting                              | Default | Covers                                                            |
-  | ------------------------------- | ------------------------------------ | ------- | ----------------------------------------------------------------- |
-  | `replace-image`, `remove-image` | `post_edit_image_timeout_s`          | 300s    | the published-featured rebuild                                    |
-  | `regen-image`, `add-image`      | `post_edit_regen_image_timeout_s`    | 300s    | image generation + that rebuild                                   |
-  | `rebuild-images`                | `post_edit_rebuild_images_timeout_s` | 600s    | re-planning every image (drafts only — never reaches the rebuild) |
-
-  Raise the value if the corpus outgrows the default. The DB writes commit
-  _before_ the rebuild starts, so a `ReadTimeout` still means the rebuild is
-  running — not that the edit failed. Verify with `poindexter tasks get`
-  rather than re-running.
+The database is written first, so a `ReadTimeout` doesn't mean the edit failed.
+Check with `poindexter tasks get` rather than running it again.
 
 ## Choosing the image when you approve
 
@@ -277,7 +265,7 @@ poindexter tasks remove-image <task_id> --which inline:2
   inline image into its place. On an approved or published post this also
   clears `posts.featured_image_url` and `cover_image_url` (the cover is what the
   site falls back to, so leaving it would bring the image back), and on a
-  published post it rebuilds the static export and refreshes the page (see above).
+  published post it refreshes the live page (see above).
 - `--which inline:N` strips that `<img>` tag from the body entirely.
   Indices aren't stored — `inline:N` is always counted live off the current
   body, so a later image renumbers down automatically after a removal. Draft

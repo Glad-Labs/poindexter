@@ -11,7 +11,7 @@ the routes. Body edits and ``inline:N`` image edits write
 published task they succeed against the draft store and change nothing publicly
 visible. ``which="featured"`` is the deliberate exception: it also rewrites the
 task's ``posts`` row whenever one exists (staged, scheduled or published), and
-rebuilds the static export when that row is live (see ``_sync_post_featured``).
+re-exports the post when that row is live (see ``_sync_post_featured``).
 That makes it the one edit that reaches a post after approval. Editing
 published ``posts.content`` remains out of scope (poindexter#523).
 
@@ -905,8 +905,8 @@ class PostEditService:
             )
 
     async def _sync_post_featured(self, task_id: str, url: str | None) -> list[str]:
-        """Carry a featured-image edit to the task's ``posts`` row, and rebuild
-        the static export when that row is live.
+        """Carry a featured-image edit to the task's ``posts`` row, and
+        re-export the post when that row is live.
 
         ``publish_post_from_task`` copies the featured image onto the posts row
         when it creates it, and nothing reads the draft store for it again:
@@ -921,18 +921,7 @@ class PostEditService:
         publish copies the draft store across when it creates one.
 
         The static export reads ``posts``, so only a live (``published``) row
-        needs a rebuild. A staged row reaches readers when it is promoted.
-
-        After the rebuild it revalidates each live post's page, in that order:
-        the page reads the exported JSON, so revalidating first would render
-        the old image again. Until 2026-12-26 it stopped at the rebuild and
-        said the site "will reflect the new image", which was up to an hour
-        away (the page's own ``revalidate``).
-
-        The rebuild re-uploads every published post's JSON, so it can outlast
-        an adapter's HTTP timeout — the DB writes above have already committed
-        by then, making a client-side timeout a slow success rather than a
-        failed edit.
+        needs an export. A staged row reaches readers when it is promoted.
         """
         warnings: list[str] = []
         try:
@@ -968,37 +957,42 @@ class PostEditService:
             )
             return warnings
         try:
-            from poindexter.services.static_export_service import export_full_rebuild
-
-            result = await export_full_rebuild(self._pool, site_config=self._site_config)
-            if result.get("success"):
-                warnings.append(await self._revalidate_live_posts(rows))
-            else:
-                warnings.append(
-                    "static export rebuild did not fully succeed"
-                    " — verify on Grafana or run rebuild_static_export manually"
-                )
+            warnings.append(await self._export_live_posts(rows))
         except Exception as e:  # noqa: BLE001 — export failure must not block the image swap
             logger.warning(
-                "static export rebuild failed after image update for %s: %s", task_id, e,
+                "live post export failed after image update for %s: %s", task_id, e,
             )
             warnings.append(
-                f"static export rebuild failed ({e!s}) — run rebuild_static_export manually"
+                f"the live post could not be exported ({e!s})"
+                " — run rebuild_static_export to update the site"
             )
         return warnings
 
-    async def _revalidate_live_posts(self, rows: Any) -> str:
-        """Refresh the page of every live row; returns the line the operator reads."""
+    async def _export_live_posts(self, rows: Any) -> str:
+        """Export every live row and refresh its page; returns the line the operator reads.
+
+        The page reads the exported JSON, so a refresh before the export, or
+        after one that failed, would only render the old image again.
+        """
         from poindexter.services.revalidation_service import trigger_isr_revalidate
+        from poindexter.services.static_export_service import export_post
 
         slugs = [str(row["slug"]) for row in rows if row["status"] == "published" and row["slug"]]
+        exported = [
+            await export_post(self._pool, slug, site_config=self._site_config) for slug in slugs
+        ]
+        if not all(exported):
+            return (
+                "the live post did not fully export"
+                " — run rebuild_static_export to update the site"
+            )
         refreshed = [
             await trigger_isr_revalidate(slug, site_config=self._site_config) for slug in slugs
         ]
         if refreshed and all(refreshed):
-            return "static export rebuilt and the live page refreshed"
+            return "live post updated and its page refreshed"
         return (
-            "static export rebuilt, but the live page could not be refreshed"
+            "live post updated, but its page could not be refreshed"
             " — it picks up the new image within an hour"
         )
 

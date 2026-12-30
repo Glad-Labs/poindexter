@@ -50,9 +50,7 @@ poindexter tasks brand-hero <task_id> --tagline "Every draft clears a gate."
 Also `POST /api/tasks/{id}/brand-hero` with `{"tagline": …, "title": …}`.
 
 Like `replace-image --which featured`, it reaches **published** posts: it writes
-`posts.featured_image_url` and triggers a static-export rebuild. It does **not**
-bust the Vercel ISR cache — revalidate the post's cache tag separately or the
-live page keeps serving the old image.
+`posts.featured_image_url` and refreshes the live page.
 
 ## The spec
 

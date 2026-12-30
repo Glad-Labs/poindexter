@@ -1393,10 +1393,9 @@ async def replace_task_image(
 
     ``featured`` also reaches the post once one exists, staged, scheduled or
     published: it rewrites posts.featured_image_url and cover_image_url, and a
-    live post gets a static-export rebuild (reported via ``warnings``).
+    live post is re-exported and its page refreshed (reported via ``warnings``).
     ``inline:N`` writes pipeline_versions.content only, which the site never
-    serves after approval, so it is draft-only in effect. Neither busts the ISR
-    cache; callers revalidate the post's cache tag separately.
+    serves after approval, so it is draft-only in effect.
     """
     full_id = await _resolve_full_task_id(db_service, task_id)
     svc = _build_edit_service(
@@ -1423,9 +1422,8 @@ async def regen_task_image(
     ``which`` = ``featured`` or ``inline:N``. Honors the no-humans/on-topic guardrails.
 
     Delegates the swap to ``replace_image``, so ``featured`` reaches the post
-    once one exists (the posts row, plus a static-export rebuild when it is
-    live) while ``inline:N`` is draft-only in effect. Slow by nature —
-    generation plus rebuild — and it does not bust the ISR cache.
+    once one exists (the posts row, plus the live page when it is published)
+    while ``inline:N`` is draft-only in effect. Slow: it generates an image.
     """
     full_id = await _resolve_full_task_id(db_service, task_id)
     svc = _build_edit_service(
@@ -1484,8 +1482,8 @@ async def remove_task_image(
     strips that ``<img>`` tag — later images renumber naturally.
 
     ``featured`` also reaches the post once one exists (clears
-    posts.featured_image_url and cover_image_url, and rebuilds the static
-    export for a live post, without busting the ISR cache); ``inline:N``
+    posts.featured_image_url and cover_image_url, and refreshes the page of
+    a live post); ``inline:N``
     writes pipeline_versions.content only and is draft-only in effect.
     """
     full_id = await _resolve_full_task_id(db_service, task_id)

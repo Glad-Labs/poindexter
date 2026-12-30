@@ -854,18 +854,11 @@ def tasks_approve_batch(
 #
 #   --which featured  → pipeline_versions.featured_image_url AND, when the task
 #                       is already published, posts.featured_image_url (keyed on
-#                       metadata->>'pipeline_task_id'), followed by
-#                       export_full_rebuild. Works end-to-end on a live post.
+#                       metadata->>'pipeline_task_id'), then exports that post
+#                       and refreshes its page. Works end-to-end on a live post.
 #   --which inline:N  → pipeline_versions.content only. The live site serves
 #                       posts.content, so against a published post these report
 #                       success and change nothing publicly visible.
-#
-# Two sharp edges on the published-featured path, both surfaced in the per-
-# command help: the static rebuild does NOT call trigger_isr_revalidate, and
-# posts/[slug] has no time-based `revalidate`, so the page keeps serving the old
-# image until something busts the tag. And the rebuild re-uploads every post
-# JSON, which can outlast the client timeout — the DB writes land first, so a
-# ReadTimeout is a slow success, not a failure.
 
 
 def _post_edit(path: str, payload: dict[str, Any], timeout_key: str | None = None) -> dict:
@@ -1008,20 +1001,16 @@ def tasks_replace_image(task_id: str, which: str, url: str) -> None:
 
     --which featured also works on PUBLISHED posts: it writes
     pipeline_versions.featured_image_url and, when the task is already
-    published, posts.featured_image_url too, then triggers a full static-export
-    rebuild so the live site serves the new image.
+    published, posts.featured_image_url too, then updates the live post and
+    refreshes its page.
 
     --which inline:N is draft-only — it rewrites pipeline_versions.content,
     which the live site never serves. Against a published post it reports
     success while changing nothing publicly visible.
 
-    On the published path, mind two things. The rebuild does NOT bust the
-    Vercel ISR cache and posts/[slug] carries no time-based revalidate, so the
-    page serves the OLD image indefinitely until you separately call
-    trigger_isr_revalidate(<slug>). And the rebuild re-uploads every post JSON,
-    which can outrun the client timeout — a ReadTimeout here means the rebuild
-    is still running, not that the edit failed; the DB writes already landed.
-    Tune the client wait with app_settings.post_edit_image_timeout_s.
+    The client waits app_settings.post_edit_image_timeout_s seconds. The
+    database is written first, so after a timeout check the post before
+    running it again.
     """
     _emit_edit_result(
         _post_edit(
@@ -1040,14 +1029,12 @@ def tasks_regen_image(task_id: str, which: str, prompt: str) -> None:
 
     Generates the image, then hands off to the same path as replace-image — so
     --which featured also works on PUBLISHED posts (updates
-    posts.featured_image_url + triggers a static-export rebuild), while
+    posts.featured_image_url and refreshes the live page), while
     --which inline:N is draft-only and no-ops against the live site.
 
-    The published path does NOT bust the Vercel ISR cache — call
-    trigger_isr_revalidate(<slug>) separately or the post keeps serving the old
-    image. Generation and rebuild are both slow: a client-side ReadTimeout does
-    not mean the edit failed, the DB writes land before the rebuild starts.
-    Tune the client timeout with app_settings.post_edit_regen_image_timeout_s.
+    Generation is slow. The client waits
+    app_settings.post_edit_regen_image_timeout_s seconds; after a timeout check
+    the post before running it again.
     """
     _emit_edit_result(
         _post_edit(
@@ -1071,9 +1058,7 @@ def tasks_brand_hero(task_id: str, tagline: str | None, title: str | None) -> No
     it cannot trip the image-gen OCR text gate.
 
     Like `replace-image --which featured`, this reaches PUBLISHED posts: it
-    writes posts.featured_image_url and triggers a static-export rebuild. It
-    does NOT bust the Vercel ISR cache, so a live post keeps serving the old
-    image until you revalidate its cache tag separately.
+    writes posts.featured_image_url and refreshes the live page.
     """
     payload: dict[str, Any] = {"tagline": tagline, "title": title}
     _emit_edit_result(
@@ -1095,15 +1080,13 @@ def tasks_remove_image(task_id: str, which: str) -> None:
     counted live off the current body.
 
     --which featured also works on PUBLISHED posts: it clears
-    posts.featured_image_url as well and triggers a full static-export rebuild.
+    posts.featured_image_url as well and refreshes the live page.
     --which inline:N is draft-only — it edits pipeline_versions.content, which
     the live site never serves, so it no-ops against a published post.
 
-    Clearing a live post's featured image does NOT bust the Vercel ISR cache —
-    call trigger_isr_revalidate(<slug>) separately or the page keeps rendering
-    the removed image. The rebuild can also outrun the client timeout; a
-    ReadTimeout means it is still running, not that the removal failed. Tune
-    the client wait with app_settings.post_edit_image_timeout_s.
+    The client waits app_settings.post_edit_image_timeout_s seconds. The
+    database is written first, so after a timeout check the post before
+    running it again.
     """
     _emit_edit_result(
         _post_edit(

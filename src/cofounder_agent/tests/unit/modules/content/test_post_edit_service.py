@@ -318,17 +318,15 @@ def _posts_updates(pool: FakePool) -> list[tuple]:
 
 
 @pytest.fixture
-def rebuilds(monkeypatch):
-    """Record export_full_rebuild calls instead of rebuilding anything."""
-    calls: list = []
+def exports(monkeypatch):
+    """Record which posts are exported instead of uploading anything."""
+    calls: list[str] = []
 
-    async def _fake_rebuild(p, *, site_config):
-        calls.append(site_config)
-        return {"success": True}
+    async def _fake_export(p, slug, *, site_config):
+        calls.append(slug)
+        return True
 
-    monkeypatch.setattr(
-        "poindexter.services.static_export_service.export_full_rebuild", _fake_rebuild,
-    )
+    monkeypatch.setattr("poindexter.services.static_export_service.export_post", _fake_export)
     return calls
 
 
@@ -347,7 +345,7 @@ def revalidated(monkeypatch):
     return calls
 
 
-async def test_sync_post_featured_updates_a_published_row(rebuilds):
+async def test_sync_post_featured_updates_a_published_row(exports):
     """posts.featured_image_url is what the static export reads, so a live
     post's row must change, not just pipeline_versions (the original bug)."""
     pool = FakePool(post_statuses=("published",))
@@ -358,7 +356,7 @@ async def test_sync_post_featured_updates_a_published_row(rebuilds):
     (update,) = _posts_updates(pool)
     assert update[1] == ("https://cdn/new.png", "task-123")
     assert any("no site_config" in w for w in warnings)
-    assert rebuilds == []
+    assert exports == []
 
 
 async def test_sync_post_featured_moves_cover_image_url_with_it():
@@ -375,7 +373,7 @@ async def test_sync_post_featured_moves_cover_image_url_with_it():
 
 
 @pytest.mark.parametrize("status", ["approved", "scheduled"])
-async def test_sync_post_featured_updates_a_staged_row(rebuilds, status):
+async def test_sync_post_featured_updates_a_staged_row(exports, status):
     """An approved task already has a posts row, and promotion flips its status
     without re-reading the draft store. Skipping it (the old task-status gate)
     let the post go live with the image it was staged with (poindexter#1103).
@@ -393,11 +391,11 @@ async def test_sync_post_featured_updates_a_staged_row(rebuilds, status):
     # UPDATE matches the task's row by task id alone, never by post status.
     where = update[0].split("WHERE", 1)[1].split("RETURNING", 1)[0]
     assert "status" not in where
-    assert rebuilds == [], "a staged post isn't live: nothing to rebuild"
+    assert exports == [], "a staged post isn't live: nothing to rebuild"
     assert warnings == [f"staged post updated ({status}) — it goes live with this image"]
 
 
-async def test_sync_post_featured_without_a_posts_row_is_a_no_op(rebuilds):
+async def test_sync_post_featured_without_a_posts_row_is_a_no_op(exports):
     """A draft that was never approved has no posts row: the UPDATE matches
     nothing, nothing is rebuilt, and there is nothing to report."""
     from poindexter.services.site_config import SiteConfig
@@ -408,25 +406,26 @@ async def test_sync_post_featured_without_a_posts_row_is_a_no_op(rebuilds):
     warnings = await svc._sync_post_featured("task-123", "https://cdn/new.png")
 
     assert len(_posts_updates(pool)) == 1
-    assert rebuilds == []
+    assert exports == []
     assert warnings == []
 
 
-async def test_sync_post_featured_rebuilds_then_refreshes_a_live_page(rebuilds, revalidated):
-    """A published row rebuilds the static export once, then refreshes its page."""
+async def test_sync_post_featured_exports_then_refreshes_a_live_post(exports, revalidated):
+    """One picture changed, so one post is exported, not all of them."""
     from poindexter.services.site_config import SiteConfig
 
-    sc = SiteConfig(initial_config={})
-    svc = PostEditService(pool=FakePool(post_statuses=("published",)), site_config=sc)
+    svc = PostEditService(
+        pool=FakePool(post_statuses=("published",)), site_config=SiteConfig(initial_config={}),
+    )
 
     warnings = await svc._sync_post_featured("task-abc", "https://cdn/img.png")
 
-    assert rebuilds == [sc], "export_full_rebuild should be called exactly once"
+    assert exports == ["post-published"]
     assert revalidated == ["post-published"]
-    assert warnings == ["static export rebuilt and the live page refreshed"]
+    assert warnings == ["live post updated and its page refreshed"]
 
 
-async def test_sync_post_featured_says_when_the_page_was_not_refreshed(rebuilds, monkeypatch):
+async def test_sync_post_featured_says_when_the_page_was_not_refreshed(exports, monkeypatch):
     from poindexter.services.site_config import SiteConfig
 
     async def _refused(slug, *, site_config):
@@ -442,25 +441,26 @@ async def test_sync_post_featured_says_when_the_page_was_not_refreshed(rebuilds,
     assert "could not be refreshed" in warning
 
 
-async def test_a_failed_rebuild_does_not_refresh_the_page(monkeypatch, revalidated):
+async def test_a_failed_export_does_not_refresh_the_page(monkeypatch, revalidated):
     """The page reads the export: refreshing it now would re-render the old image."""
     from poindexter.services.site_config import SiteConfig
 
-    async def _failed(p, *, site_config):
-        return {"success": False}
+    async def _failed(p, slug, *, site_config):
+        return False
 
-    monkeypatch.setattr("poindexter.services.static_export_service.export_full_rebuild", _failed)
+    monkeypatch.setattr("poindexter.services.static_export_service.export_post", _failed)
     svc = PostEditService(
         pool=FakePool(post_statuses=("published",)), site_config=SiteConfig(initial_config={}),
     )
-    await svc._sync_post_featured("task-abc", "https://cdn/img.png")
+    (warning,) = await svc._sync_post_featured("task-abc", "https://cdn/img.png")
 
     assert revalidated == []
+    assert "did not fully export" in warning
 
 
-async def test_sync_post_featured_reports_a_failed_update(rebuilds):
+async def test_sync_post_featured_reports_a_failed_update(exports):
     """A failed posts write is reported: the draft store has the edit, the
-    post doesn't, and a rebuild would only republish the old image."""
+    post doesn't, and an export would only republish the old image."""
 
     class _FailingPool(FakePool):
         async def fetch(self, sql, *args):
@@ -470,7 +470,7 @@ async def test_sync_post_featured_reports_a_failed_update(rebuilds):
 
     warnings = await svc._sync_post_featured("task-123", "https://cdn/new.png")
 
-    assert rebuilds == []
+    assert exports == []
     assert len(warnings) == 1
     assert "update failed (connection reset)" in warnings[0]
     assert "keeps its previous image" in warnings[0]
@@ -490,19 +490,14 @@ async def test_replace_featured_reaches_a_staged_post():
     assert result.warnings == ["staged post updated (approved) — it goes live with this image"]
 
 
-async def test_regen_image_propagates_warnings_from_published_post(monkeypatch):
-    """Warnings from replace_image (e.g. rebuild triggered) surface in the regen result."""
+async def test_regen_image_propagates_warnings_from_published_post(monkeypatch, exports):
+    """Warnings from replace_image (e.g. live post updated) surface in the regen result."""
     pool = FakePool(content="body", version=1, post_statuses=("published",))
 
     async def fake_upload(self, path, task_id):
         return "https://cdn/generated/new.webp"
 
     monkeypatch.setattr(PostEditService, "_upload_image", fake_upload, raising=True)
-
-    async def _fake_rebuild(p, *, site_config):
-        return {"success": True}
-
-    monkeypatch.setattr("poindexter.services.static_export_service.export_full_rebuild", _fake_rebuild)
 
     from poindexter.services.site_config import SiteConfig
 
@@ -511,9 +506,7 @@ async def test_regen_image_propagates_warnings_from_published_post(monkeypatch):
     result = await svc.regen_image("t1", which="featured", prompt="a teal robot")
 
     assert result.ok
-    assert any("rebuilt" in w for w in result.warnings), (
-        "rebuild warning should propagate through regen_image → replace_image"
-    )
+    assert result.warnings == ["live post updated and its page refreshed"]
 
 
 # ---------------------------------------------------------------------------
@@ -554,7 +547,7 @@ async def test_remove_featured_clears_to_null():
     assert featured and featured[0][1][0] is None
 
 
-async def test_remove_featured_on_published_task_clears_posts_row(rebuilds):
+async def test_remove_featured_on_published_task_clears_posts_row(exports):
     """No promote-an-inline-image magic: a published post's featured image
     goes to NULL, cover_image_url with it (the static export falls back to the
     cover, so leaving it republished the removed image), and the static
@@ -569,7 +562,7 @@ async def test_remove_featured_on_published_task_clears_posts_row(rebuilds):
     (update,) = _posts_updates(pool)
     assert update[1] == (None, "t1")
     assert "cover_image_url = $1" in update[0]
-    assert len(rebuilds) == 1
+    assert len(exports) == 1
 
 
 async def test_remove_image_bad_which_raises():

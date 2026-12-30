@@ -630,15 +630,13 @@ async def replace_post_image(task_id: str, which: str, url: str) -> str:
     ``which`` = ``featured`` or ``inline:N`` (1-based — the N-th inline <img>).
 
     ``featured`` works on PUBLISHED posts too: it updates
-    posts.featured_image_url and triggers a full static-export rebuild.
+    posts.featured_image_url and refreshes the live page.
     ``inline:N`` is draft-only — it edits pipeline_versions.content, which the
     live site never serves, so it reports success but changes nothing publicly
     visible on a published post.
 
-    The published path does NOT bust the Vercel ISR cache, so the live page
-    keeps serving the old image until the ``posts`` / ``post:<slug>`` tag is
-    revalidated separately. The rebuild is slow enough to time out client-side;
-    a timeout means it is still running, not that the edit failed.
+    The database is written first, so after a timeout check the post before
+    calling this again.
     """
     result = await _api(
         "POST", f"/api/tasks/{task_id}/replace-image", {"which": which, "url": url},
@@ -656,11 +654,9 @@ async def regen_post_image(task_id: str, which: str, prompt: str) -> str:
     on-topic guardrails configured for image generation.
 
     Hands off to the same path as replace_post_image, so ``featured`` reaches
-    PUBLISHED posts (updates posts.featured_image_url + rebuilds the static
-    export) while ``inline:N`` stays draft-only and no-ops against the live
-    site. The published path does not bust the ISR cache — the page serves the
-    old image until the ``posts`` / ``post:<slug>`` tag is revalidated. Expect
-    slow calls: a client timeout does not mean the edit failed.
+    PUBLISHED posts (updates posts.featured_image_url and refreshes the live
+    page) while ``inline:N`` stays draft-only and no-ops against the live
+    site. Expect slow calls: a client timeout does not mean the edit failed.
     """
     result = await _api(
         "POST", f"/api/tasks/{task_id}/regen-image", {"which": which, "prompt": prompt},
@@ -704,10 +700,8 @@ async def remove_post_image(task_id: str, which: str) -> str:
     an inline image renumbers the rest naturally.
 
     ``featured`` reaches PUBLISHED posts — it also clears
-    posts.featured_image_url and triggers a static-export rebuild, though it
-    does NOT bust the Vercel ISR cache, so the live page keeps rendering the
-    removed image until the ``posts`` / ``post:<slug>`` tag is revalidated
-    separately. ``inline:N`` is draft-only and no-ops against the live site.
+    posts.featured_image_url and refreshes the live page. ``inline:N`` is
+    draft-only and no-ops against the live site.
     """
     result = await _api("POST", f"/api/tasks/{task_id}/remove-image", {"which": which})
     if result.get("error"):

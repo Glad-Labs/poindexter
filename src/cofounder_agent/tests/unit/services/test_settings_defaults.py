@@ -1014,14 +1014,10 @@ def test_rebuild_images_timeout_default_present():
     assert DEFAULTS["post_edit_rebuild_images_timeout_s"] == "600"
 
 
-def test_post_edit_image_timeout_default_covers_a_full_corpus_rebuild():
-    """replace-image / remove-image --which featured run export_full_rebuild
-    inline on a published post, re-uploading every published post's JSON.
-
-    Measured 2026-07-31: 43.4s at 164 posts. The old hardcoded 30s client
-    timeout was already below that, so a successful edit surfaced to the
-    operator as a ReadTimeout. Keep enough headroom for corpus growth.
-    """
+def test_post_edit_image_timeout_default_outlasts_updating_a_live_post():
+    """replace-image / remove-image --which featured also export the live post,
+    the listings, the feed and the sitemap before they answer. A wait shorter
+    than that shows the operator a ReadTimeout for an edit that worked."""
     from poindexter.services.settings_defaults import DEFAULTS
 
     assert float(DEFAULTS["post_edit_image_timeout_s"]) >= 120.0

@@ -227,26 +227,19 @@ def test_image_command_help_documents_published_featured_support(runner, command
 
 
 @pytest.mark.parametrize("command", ["replace-image", "regen-image", "remove-image"])
-def test_image_command_help_documents_isr_and_timeout_caveats(runner, command):
-    """The two ways the published path surprises an operator must be in --help.
-
-    The rebuild does not call trigger_isr_revalidate and posts/[slug] has no
-    time-based revalidate, so the live page serves the old image until the cache
-    tag is busted; and the rebuild can outlast the client timeout after the DB
-    writes have already committed, so a ReadTimeout is a slow success.
-    """
+def test_image_command_help_explains_a_timeout(runner, command):
+    """The database is written before the slow part, so a ReadTimeout is not a
+    failed edit, and --help must say to check before running it again."""
     result = runner.invoke(tasks_group, [command, "--help"])
     assert result.exit_code == 0, result.output
     help_text = result.output.lower()
-    assert "isr" in help_text, f"{command} --help omits the ISR cache caveat"
-    assert "timeout" in help_text, f"{command} --help omits the slow-rebuild timeout caveat"
+    assert "timeout" in help_text, f"{command} --help omits the timeout caveat"
 
 
 # ---------------------------------------------------------------------------
 # client-timeout wiring — _post_edit falls back to a hardcoded 30s unless the
 # call site names a timeout_key. replace-image / remove-image named none, but
-# --which featured on a published post runs export_full_rebuild inline, which
-# re-uploads every published post's JSON (measured 43.4s at 164 posts). So a
+# --which featured on a published post also updates the live site inline. So a
 # committed edit surfaced to the operator as a ReadTimeout. The key each
 # command reads is part of the operator contract — app_settings can only tune
 # a wait that the command actually looks up.

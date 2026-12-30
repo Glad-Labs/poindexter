@@ -125,16 +125,12 @@ fallback trades a visible failure for an invisible one.
 
 `poindexter tasks regen-image <task_id> --which featured --prompt "..."` reaches
 published posts: it writes `posts.featured_image_url` and `cover_image_url`, and
-rebuilds the static export. It reaches a staged or scheduled post too, which
+refreshes the live page. It reaches a staged or scheduled post too, which
 then goes live with the new image (see
 [post-editing.md](../operations/post-editing.md#featured-image-edits-after-approval)).
-Two caveats, both long-standing:
 
-- it does **not** bust the Vercel ISR cache — call `trigger_isr_revalidate(<slug>)`
-  separately or the page serves the old render indefinitely;
-- generation plus rebuild routinely outruns the client timeout. A `ReadTimeout`
-  means the rebuild is still running, not that the edit failed — the DB writes
-  land first, so verify in the DB rather than retrying.
+Generation can outrun the client timeout. A `ReadTimeout` doesn't mean the edit
+failed, so check the post rather than retrying.
 
 Find gaps with:
 
