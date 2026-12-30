@@ -50,7 +50,10 @@ from poindexter.services.auth.oauth_issuer import (
     DEFAULT_TTL_SECONDS,
     issue_token,
 )
-from poindexter.services.auth.oauth_provider import PoindexterOAuthProvider
+from poindexter.services.auth.oauth_provider import (
+    DEFAULT_REFRESH_TTL_DAYS,
+    PoindexterOAuthProvider,
+)
 from poindexter.services.database_service import DatabaseService
 from poindexter.services.logger_config import get_logger
 from poindexter.utils.rate_limiter import _settings_limit, limiter
@@ -79,6 +82,12 @@ def _issuer_url(request: Request, site_config: Any) -> str:
     if explicit:
         return explicit.rstrip("/")
     return f"{request.url.scheme}://{request.url.netloc}".rstrip("/")
+
+
+def _refresh_ttl_days(site_config: Any) -> int:
+    if site_config is None:
+        return DEFAULT_REFRESH_TTL_DAYS
+    return site_config.get_int("oauth_refresh_token_ttl_days", DEFAULT_REFRESH_TTL_DAYS)
 
 
 def _resource_url(issuer: str) -> str:
@@ -111,7 +120,7 @@ def _build_sdk_routes(
     pool = getattr(db_service, "pool", None)
     if pool is None:
         raise RuntimeError("database pool unavailable")
-    provider = PoindexterOAuthProvider(pool)
+    provider = PoindexterOAuthProvider(pool, refresh_ttl_days=_refresh_ttl_days(site_config))
     # 2026-05-12 security audit (P0): open Dynamic Client Registration
     # (DCR) at /register lets any unauthenticated visitor self-issue a
     # client with default scopes mcp:read+mcp:write, then exchange it

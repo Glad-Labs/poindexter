@@ -77,7 +77,7 @@ env:
 jobs:
   backend-lint:
     # Source-repo only — same rationale as ports-lint.yml / grafana-panels-lint.yml.
-    # The public mirror is force-pushed (checks gate nothing there). A FORK
+    # The public mirror is written by the sync (checks gate nothing there). A FORK
     # (repo name != Glad-Labs/poindexter) still runs it.
     if: github.repository != 'Glad-Labs/poindexter'
     # CI_RUNNER seam (see docs/operations/self-hosted-ci-runner.md): runs on the

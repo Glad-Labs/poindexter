@@ -106,9 +106,9 @@ jobs:
     env:
       COV: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--cov=poindexter --cov=main --cov=middleware --cov-append --cov-fail-under=1 --cov-report=' || '' }}
       # Public-mirror CI-minutes dedup. Every pytest step runs through $PYTEST.
-      # On the source repo it's a normal run; on the force-pushed public mirror
+      # On the source repo it's a normal run; on the public mirror
       # (Glad-Labs/poindexter) it degrades to `--collect-only`. Rationale: the
-      # mirror is rebuilt + force-pushed on every sync, so its status checks
+      # mirror is written by the sync, which bypasses its rules, so its status checks
       # gate NOTHING (the commit is already public) — re-running the full suite
       # there just re-tests code the source already gated. A collect-only smoke
       # still IMPORTS every test module, so it catches the one mirror-specific
@@ -918,7 +918,7 @@ jobs:
         # `coverage report`/`xml` exit non-zero when the .coverage file holds no
         # data — the precise #1292 regression. On the SOURCE repo, let that fail
         # the nightly (loud), so a future "coverage machinery produced nothing"
-        # can't masquerade as green. On the force-pushed public mirror $PYTEST
+        # can't masquerade as green. On the public mirror $PYTEST
         # degrades to --collect-only (no execution data BY DESIGN), so stay
         # advisory there to avoid a permanently-red nightly that gates nothing.
         run: |

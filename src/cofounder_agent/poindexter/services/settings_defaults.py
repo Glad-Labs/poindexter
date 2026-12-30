@@ -7162,6 +7162,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'worker_hang_dump_seconds': '300',
     'sentry_debug_logging': 'false',
     'oauth_dcr_enabled': 'false',
+    # Days a browser-signed-in client (the claude.ai connector) stays signed in
+    # without being used. 0 = no refresh tokens: sign in again every hour.
+    'oauth_refresh_token_ttl_days': '90',
 
     # ----- Seed-gap audit, 2026-09-25 (scripts/ci/settings_phantom_read_lint.py) -----
     # These keys were read in code (so tunable in principle) but seeded
@@ -9207,6 +9210,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'worker_hang_dump_seconds': {'owner': 'worker_service', 'value_type': 'integer'},
     'sentry_debug_logging': {'owner': 'sentry_integration', 'value_type': 'boolean'},
     'oauth_dcr_enabled': {'owner': 'oauth_routes', 'value_type': 'boolean'},
+    'oauth_refresh_token_ttl_days': {'owner': 'oauth_routes', 'value_type': 'integer'},
 
     # ----- Seed-gap audit, 2026-09-25 (see the matching DEFAULTS section) -----
     'embedding_model': {'owner': 'rag_engine', 'value_type': 'model'},

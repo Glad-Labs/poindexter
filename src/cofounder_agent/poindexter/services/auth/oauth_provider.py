@@ -7,6 +7,20 @@ the HTTP plumbing (``/authorize``, ``/token``, ``/register``,
 ``/.well-known/oauth-authorization-server``, PKCE S256 verify, client
 authentication, etc.); we just plug in the storage and the token mint.
 
+## Staying signed in
+
+An access token lasts an hour. A client that signed in through a browser gets a
+refresh token with it and trades that for the next access token, so it stays
+signed in for as long as it is used at least once every
+``oauth_refresh_token_ttl_days``. Until 2026-12-30 none was issued, on the
+belief that the claude.ai connector would mint a new token from its client
+secret. It does not: every call more than an hour after signing in was refused
+until someone reconnected it by hand.
+
+The token is not replaced on each use. OAuth 2.1 (section 4.3.1) asks for that
+only of clients without a secret, and those get no refresh token here; for the
+rest, a replacement lost to a dropped connection would sign the client out.
+
 ## Solo-operator authorization
 
 ``authorize()`` doesn't render a consent screen. The whole point of
@@ -49,6 +63,8 @@ from poindexter.services.auth.oauth_issuer import (
     generate_authorization_code,
     generate_client_id,
     generate_client_secret,
+    generate_refresh_token,
+    hash_refresh_token,
     issue_token,
     signing_key,
     verify_token,
@@ -63,6 +79,9 @@ logger = get_logger(__name__)
 # client to POST the exchange.
 _AUTH_CODE_TTL_SECONDS = 300
 
+#: How long an unused refresh token lasts. ``oauth_refresh_token_ttl_days``.
+DEFAULT_REFRESH_TTL_DAYS = 90
+
 
 class PoindexterOAuthProvider(OAuthAuthorizationServerProvider[
     AuthorizationCode, RefreshToken, AccessToken,
@@ -74,8 +93,10 @@ class PoindexterOAuthProvider(OAuthAuthorizationServerProvider[
     holding a connection.
     """
 
-    def __init__(self, pool):
+    def __init__(self, pool, *, refresh_ttl_days: int = DEFAULT_REFRESH_TTL_DAYS):
+        """``refresh_ttl_days`` of 0 or less issues and accepts no refresh tokens."""
         self._pool = pool
+        self._refresh_ttl_days = refresh_ttl_days
 
     # ------------------------------------------------------------------
     # Helpers
@@ -321,33 +342,113 @@ class PoindexterOAuthProvider(OAuthAuthorizationServerProvider[
             token_type="Bearer",
             expires_in=claims.expires_at - claims.issued_at,
             scope=" ".join(sorted(claims.scopes)) or None,
-            refresh_token=None,
+            refresh_token=await self._issue_refresh_token(client, sorted(claims.scopes)),
         )
 
     # ------------------------------------------------------------------
-    # Provider Protocol — refresh tokens (not implemented yet)
+    # Provider Protocol — refresh tokens
     # ------------------------------------------------------------------
+
+    async def _issue_refresh_token(
+        self, client: OAuthClientInformationFull, scopes: list[str],
+    ) -> str | None:
+        """Store a new refresh token for ``client``, or None where it may not have one."""
+        if (
+            self._refresh_ttl_days <= 0
+            or "refresh_token" not in client.grant_types
+            or not client.client_secret
+            or client.token_endpoint_auth_method == "none"
+        ):
+            return None
+        token = generate_refresh_token()
+        async with self._pool.acquire() as conn:
+            await conn.execute("DELETE FROM oauth_refresh_tokens WHERE expires_at < NOW()")
+            await conn.execute(
+                """
+                INSERT INTO oauth_refresh_tokens (token_hash, client_id, scopes, expires_at)
+                VALUES ($1, $2, $3, NOW() + make_interval(days => $4))
+                """,
+                hash_refresh_token(token),
+                client.client_id,
+                scopes,
+                self._refresh_ttl_days,
+            )
+        return token
 
     async def load_refresh_token(
         self,
         client: OAuthClientInformationFull,
         refresh_token: str,
     ) -> RefreshToken | None:
-        # No refresh token issuance yet — clients re-run the auth flow
-        # when their access token expires. Anthropic's Custom Connector
-        # caches the client_id+secret and re-mints transparently, so the
-        # UX cost of skipping refresh is zero in practice.
-        return None
+        """The stored token, or None if unknown, expired or another client's."""
+        if self._refresh_ttl_days <= 0:
+            return None
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT client_id, scopes, expires_at
+                  FROM oauth_refresh_tokens
+                 WHERE token_hash = $1 AND client_id = $2 AND expires_at > NOW()
+                """,
+                hash_refresh_token(refresh_token),
+                client.client_id,
+            )
+        if row is None:
+            return None
+        return RefreshToken(
+            token=refresh_token,
+            client_id=row["client_id"],
+            scopes=list(row["scopes"] or []),
+            expires_at=int(row["expires_at"].timestamp()),
+        )
 
     async def exchange_refresh_token(
         self,
         client: OAuthClientInformationFull,
         refresh_token: RefreshToken,
         scopes: list[str],
-    ) -> OAuthToken:  # pragma: no cover
-        raise TokenError(
-            error="unsupported_grant_type",
-            error_description="refresh tokens are not currently issued",
+    ) -> OAuthToken:
+        """A new access token, and the refresh token good for another full term.
+
+        The SDK has checked the client's secret and that ``scopes`` were in the
+        original sign-in. A scope since taken off the client is dropped here, so
+        narrowing a client takes effect within the hour.
+        """
+        still_granted = set((client.scope or "").split())
+        granted = [s for s in scopes if s in still_granted]
+        if not granted:
+            raise TokenError(
+                error="invalid_scope",
+                error_description="none of the requested scopes are granted to this client any more",
+            )
+        async with self._pool.acquire() as conn, conn.transaction():
+            extended = await conn.fetchval(
+                """
+                UPDATE oauth_refresh_tokens
+                   SET last_used_at = NOW(),
+                       expires_at = NOW() + make_interval(days => $3)
+                 WHERE token_hash = $1 AND client_id = $2 AND expires_at > NOW()
+                RETURNING token_hash
+                """,
+                hash_refresh_token(refresh_token.token),
+                client.client_id,
+                self._refresh_ttl_days,
+            )
+            if extended is None:
+                raise TokenError(
+                    error="invalid_grant", error_description="refresh token has been revoked",
+                )
+            await conn.execute(
+                "UPDATE oauth_clients SET last_used_at = NOW() WHERE client_id = $1",
+                client.client_id,
+            )
+        access_token, claims = issue_token(client.client_id or "", granted)
+        return OAuthToken(
+            access_token=access_token,
+            token_type="Bearer",
+            expires_in=claims.expires_at - claims.issued_at,
+            scope=" ".join(sorted(claims.scopes)) or None,
+            refresh_token=refresh_token.token,
         )
 
     # ------------------------------------------------------------------
@@ -372,13 +473,23 @@ class PoindexterOAuthProvider(OAuthAuthorizationServerProvider[
         self,
         token: AccessToken | RefreshToken,
     ) -> None:
-        """Best-effort revocation by client.
+        """Best-effort revocation.
 
-        Stateless JWTs aren't individually revocable — once minted, they
+        A refresh token is deleted on its own and the client keeps working, so
+        disconnecting in claude.ai does not stop it from connecting again.
+
+        An access token revokes the whole client. Stateless JWTs aren't individually revocable — once minted, they
         verify until they expire. What we *can* do is mark the client
         revoked so no new tokens are issued for it. The 60-min TTL on
         the access token bounds the leak window.
         """
+        if isinstance(token, RefreshToken):
+            async with self._pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM oauth_refresh_tokens WHERE token_hash = $1",
+                    hash_refresh_token(token.token),
+                )
+            return
         async with self._pool.acquire() as conn:
             await conn.execute(
                 """

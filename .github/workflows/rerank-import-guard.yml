@@ -20,7 +20,7 @@
 #
 # NOT a required check (mirrors ports-lint / grafana-panels-lint): paths-gated so
 # it only spends minutes when deps actually change, and source-repo-only — the
-# public mirror is force-pushed (its checks gate nothing) and a FORK still runs
+# public mirror is written by the sync (its checks gate nothing) and a FORK still runs
 # it. Promote to a required check via branch protection if you want it to block
 # the dependabot auto-merge path.
 name: rerank-import-guard
@@ -55,7 +55,7 @@ permissions:
 jobs:
   rerank-import-guard:
     # Source-repo only — same rationale as ports-lint.yml. The public mirror is
-    # force-pushed (checks gate nothing) and this isn't a required check there;
+    # written by the sync (checks gate nothing) and this isn't a required check there;
     # re-installing torch to re-import the same public deps buys nothing. A FORK
     # (repo name != Glad-Labs/poindexter) still runs it.
     if: github.repository != 'Glad-Labs/poindexter'

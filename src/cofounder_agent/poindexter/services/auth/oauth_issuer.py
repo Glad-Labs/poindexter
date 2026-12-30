@@ -32,6 +32,7 @@ third layer; the SDK already covers the AS-flow plumbing.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import time
@@ -120,6 +121,17 @@ def generate_authorization_code() -> str:
     leave headroom and stay on a tidy round number.
     """
     return secrets.token_urlsafe(32)
+
+
+def generate_refresh_token() -> str:
+    """256 random bits. Only its hash is stored, see :func:`hash_refresh_token`."""
+    return f"pdxr_{secrets.token_urlsafe(32)}"
+
+
+def hash_refresh_token(token: str) -> str:
+    """The stored form. A plain SHA-256 is enough: the token is random, not a
+    password someone chose, so there is nothing to guess."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------

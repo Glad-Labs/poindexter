@@ -14,14 +14,15 @@ as Phase 1 of the umbrella OAuth migration (#241).
 ## Auth
 
 Every HTTP request must carry ``Authorization: Bearer <jwt>`` where
-``<jwt>`` was minted by the worker at ``POST /oauth/token``. Mint one
-via the operator CLI:
+``<jwt>`` was minted by the worker at ``POST /token``. A client registered
+with ``poindexter auth register-client`` gets one in either of two ways:
 
-    poindexter auth register-client \\
-        --name custom-connector --scopes "mcp:read mcp:write"
-    # captures client_id + client_secret (shown ONCE)
+- **claude.ai** signs in through the browser (``/authorize``, then ``/token``)
+  and renews with a refresh token, so it stays connected as long as it is used
+  within ``oauth_refresh_token_ttl_days`` (default 90).
+- **A script** posts its own credentials:
 
-    curl -s -X POST http://localhost:8002/oauth/token \\
+    curl -s -X POST http://localhost:8002/token \\
         -d grant_type=client_credentials \\
         -d client_id=<id> -d client_secret=<secret> \\
       | jq -r .access_token
@@ -54,25 +55,29 @@ Env vars:
 
 ## Reaching it from a phone
 
-Front the worker with Tailscale Funnel (or any reverse proxy giving
-you a stable public hostname) — e.g.
-``https://<your-funnel-host>.ts.net`` → ``localhost:8002``. Add a
-sub-path rule that routes ``/mcp`` to this server's port:
+claude.ai calls from Anthropic's servers, so the host has to be public:
+Tailscale Funnel, or any reverse proxy with a stable HTTPS name. Route
+``/mcp`` to this server and the sign-in paths to the worker (``:8002``):
 
-    tailscale serve --bg --https=443 --set-path=/mcp \\
-        proxy http://127.0.0.1:8004
+    tailscale funnel --bg --set-path=/mcp http://127.0.0.1:8004/mcp
+    for p in authorize token revoke register \\
+             .well-known/oauth-protected-resource \\
+             .well-known/oauth-authorization-server; do
+        tailscale funnel --bg --set-path=/$p http://127.0.0.1:8002/$p
+    done
 
-Then register at https://claude.ai/settings/connectors with:
+Set ``oauth_issuer_url`` to ``https://<your-funnel-host>.ts.net`` so the
+sign-in documents name that host. Then register a client. claude.ai asks for
+every scope the server advertises, so grant all four:
 
-- URL:                ``https://<your-funnel-host>.ts.net/mcp``
-- Auth:               OAuth 2.1
-- Authorization URL:  (none — Client Credentials Grant)
-- Token URL:          ``https://<your-funnel-host>.ts.net/oauth/token``
-- Client ID:          ``pdx_…`` from ``poindexter auth register-client``
-- Client Secret:      shown by the same command (capture it once)
+    poindexter auth register-client --name claude-ai \\
+        --scopes "api:read api:write mcp:read mcp:write" \\
+        --redirect-uri https://claude.ai/api/mcp/auth_callback \\
+        --redirect-uri https://claude.com/api/mcp/auth_callback
 
-The Custom Connector UI handles the token exchange, refresh, and
-expiry transparently.
+Add the connector at https://claude.ai/settings/connectors with the URL
+``https://<your-funnel-host>.ts.net/mcp`` and, under advanced settings, that
+client's ID and secret (the secret is shown once).
 
 Tracking issues: Glad-Labs/poindexter#237 (parent), #240 (this file),
 #241 (OAuth umbrella).

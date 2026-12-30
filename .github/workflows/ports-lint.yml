@@ -41,7 +41,7 @@ permissions:
 jobs:
   ports-lint:
     # Source-repo only — same rationale as grafana-panels-lint.yml. The public
-    # mirror is force-pushed (checks gate nothing) and this isn't a required
+    # mirror is written by the sync (checks gate nothing) and this isn't a required
     # check there; it would just re-lint the same public files the source
     # already checked. A FORK (repo name != Glad-Labs/poindexter) still runs it.
     if: github.repository != 'Glad-Labs/poindexter'
