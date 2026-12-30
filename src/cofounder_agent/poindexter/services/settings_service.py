@@ -12,6 +12,7 @@ requested.
 import os
 import time
 
+from poindexter.plugins.secrets import encrypt_if_secret
 from poindexter.services.logger_config import get_logger
 from poindexter.services.settings_categories import resolve_category
 from poindexter.services.settings_read_sink import record_read
@@ -121,7 +122,7 @@ class SettingsService:
         row's column alone. A NEW row takes ``category`` from
         ``resolve_category(key)`` when none is given (the same answer the boot
         seeder and ``AdminDatabase.set_setting`` give) and ``is_secret``
-        FALSE.
+        FALSE. A value for a secret row is stored encrypted.
 
         The DO UPDATE arms read the bound parameters, NOT ``EXCLUDED``.
         ``EXCLUDED`` is the row proposed for insertion, and the new-row
@@ -134,6 +135,7 @@ class SettingsService:
         type.
         """
         async with self.pool.acquire() as conn:
+            value = await encrypt_if_secret(conn, key, value, is_secret=is_secret)
             await conn.execute(
                 """
                 INSERT INTO app_settings (key, value, category, description, is_secret, updated_at)

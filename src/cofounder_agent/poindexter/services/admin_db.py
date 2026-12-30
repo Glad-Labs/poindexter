@@ -16,6 +16,7 @@ from typing import Any
 
 from asyncpg import Pool
 
+from poindexter.plugins.secrets import encrypt_if_secret
 from poindexter.schemas.database_response_models import (
     CostLogResponse,
     SettingResponse,
@@ -585,6 +586,9 @@ class AdminDatabase(DatabaseServiceMixin):
         implicit "bring this setting back" operation. To disable a key
         without losing the value, call `set_setting_active(key, False)`.
 
+        `value=None` keeps an existing row's value (a new row starts with '').
+        A value for a row marked `is_secret` is stored encrypted.
+
         `description=None` keeps an existing row's description (a new row
         starts with ''); an explicit value, including '', is written.
         `category=None` is resolved from the key (see below), so it does NOT
@@ -594,7 +598,11 @@ class AdminDatabase(DatabaseServiceMixin):
         """
         del display_name
         try:
-            value_str = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
+            value_str = (
+                None if value is None
+                else json.dumps(value) if isinstance(value, (dict, list))
+                else str(value)
+            )
             # Close the third category writer: an ad-hoc set_setting with no
             # category previously defaulted to 'general' (and, on UPDATE, could
             # clobber a good category back to 'general'). Defer to the resolver
@@ -611,12 +619,14 @@ class AdminDatabase(DatabaseServiceMixin):
             # NULL here, so EXCLUDED.category is the explicit-or-resolved
             # value, which is meant to win.) $4 is reused, hence the casts.
             async with self.pool.acquire() as conn:
+                if value_str is not None:
+                    value_str = await encrypt_if_secret(conn, key, value_str)
                 await conn.execute(
                     """
                     INSERT INTO app_settings (key, value, category, description, is_active)
-                    VALUES ($1, $2, COALESCE($3, 'general'), COALESCE($4::text, ''), true)
+                    VALUES ($1, COALESCE($2::text, ''), COALESCE($3, 'general'), COALESCE($4::text, ''), true)
                     ON CONFLICT (key) DO UPDATE SET
-                        value       = EXCLUDED.value,
+                        value       = COALESCE($2::text, app_settings.value),
                         category    = COALESCE(EXCLUDED.category, app_settings.category),
                         description = COALESCE($4::text, app_settings.description),
                         is_active   = true,
@@ -631,7 +641,7 @@ class AdminDatabase(DatabaseServiceMixin):
                 # Never log the value — some keys are credentials and this
                 # runs at INFO so it lands in persistent log files. Key
                 # name + length is enough to confirm the write happened.
-                logger.info("Setting saved: %s (value length=%d)", key, len(value_str))
+                logger.info("Setting saved: %s (value length=%d)", key, len(value_str or ""))
                 return True
         except Exception as e:
             logger.error(

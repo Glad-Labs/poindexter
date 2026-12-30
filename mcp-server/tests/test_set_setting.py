@@ -188,3 +188,18 @@ async def test_rest_api_error_is_surfaced_not_swallowed() -> None:
 
     assert "Failed to update" in result
     assert "read-only" in result
+
+
+@pytest.mark.asyncio
+async def test_reports_the_value_the_api_returned() -> None:
+    """The API masks a secret, so the reply doesn't repeat it."""
+    with (
+        patch.object(server, "_get_pool", AsyncMock(return_value=_FakePool())),
+        patch.object(server, "_api", AsyncMock(return_value={"key": "k", "value": "********"})),
+        patch(
+            "poindexter.services.agent_permissions.check_write_permission",
+            AsyncMock(return_value=(True, False)),
+        ),
+    ):
+        result = await server.set_setting("k", "s3cr3t")
+    assert result == "Updated: k = ********"

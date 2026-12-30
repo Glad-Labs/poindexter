@@ -95,8 +95,8 @@ def signing_key() -> str:
     if not key:
         raise OAuthError(
             f"{_KEY_ENV} env var is required for OAuth issuer. "
-            "Bootstrap.toml should set it; if it's missing, run "
-            "`poindexter setup --rotate-secrets` to regenerate."
+            "It is poindexter_secret_key in ~/.poindexter/bootstrap.toml. If that is lost, "
+            "see docs/operations/secret-rotation.md."
         )
     return key
 

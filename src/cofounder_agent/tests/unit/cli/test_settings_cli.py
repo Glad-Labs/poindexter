@@ -730,3 +730,17 @@ class TestSettingsGetReveal:
 
         assert result.exit_code != 0
         assert "nope" in (result.stdout + result.stderr)
+
+
+@pytest.mark.unit
+def test_list_including_inactive_hides_secrets_in_json(monkeypatch):
+    conn = MagicMock()
+    conn.fetch = AsyncMock(return_value=[
+        {"key": "a_token", "value": "s3cr3t", "is_secret": True, "is_active": True},
+        {"key": "plain", "value": "shown", "is_secret": False, "is_active": True},
+    ])
+    conn.close = AsyncMock()
+    with _patch_resolve_dsn(), patch("asyncpg.connect", new=AsyncMock(return_value=conn)):
+        result = CliRunner().invoke(settings_group, ["list", "--include-inactive", "--json"])
+    assert result.exit_code == 0, result.output
+    assert [r["value"] for r in json.loads(result.output)] == ["(encrypted)", "shown"]

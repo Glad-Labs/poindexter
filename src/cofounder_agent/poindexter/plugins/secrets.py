@@ -75,8 +75,8 @@ def _key() -> str:
     if not k:
         raise SecretsError(
             f"{_KEY_ENV} env var is required for encrypted secrets. "
-            "Bootstrap.toml should set it; regenerate with `poindexter setup --rotate-secrets` "
-            "if missing."
+            "It is poindexter_secret_key in ~/.poindexter/bootstrap.toml. If that is lost, "
+            "see docs/operations/secret-rotation.md."
         )
     return k
 
@@ -147,6 +147,33 @@ async def get_secret(conn: Any, key: str) -> str | None:
     return plaintext
 
 
+async def _encrypt(conn: Any, value: str) -> str:
+    """``value`` as it is stored for a secret row."""
+    ciphertext = await conn.fetchval(
+        "SELECT encode(pgp_sym_encrypt($1, $2), 'base64')", value, _key(),
+    )
+    return f"{_ENC_PREFIX}{ciphertext}"
+
+
+async def encrypt_if_secret(
+    conn: Any, key: str, value: str, *, is_secret: bool | None = None,
+) -> str:
+    """``value`` as it should be stored for ``key``: encrypted if its row is a secret.
+
+    ``is_secret`` is what the caller is about to set, None when it leaves the
+    row's own flag alone. For the general settings writers, whose caller names a key without saying
+    what kind it is. Until 2026-12-30 they stored a secret's new value in the
+    clear, where it stayed until the next worker boot encrypted it.
+    """
+    if not value or is_encrypted(value):
+        return value
+    if is_secret is None:
+        is_secret = await conn.fetchval(
+            "SELECT is_secret FROM app_settings WHERE key = $1", key,
+        )
+    return await _encrypt(conn, value) if is_secret is True else value
+
+
 async def set_secret(
     conn: Any,
     key: str,
@@ -167,12 +194,7 @@ async def set_secret(
     the generic ``poindexter settings set <key> <val> --secret
     --category finance`` path — pass it through here.
     """
-    ciphertext = await conn.fetchval(
-        "SELECT encode(pgp_sym_encrypt($1, $2), 'base64')",
-        value,
-        _key(),
-    )
-    stored = f"{_ENC_PREFIX}{ciphertext}"
+    stored = await _encrypt(conn, value)
     await conn.execute(
         """
         INSERT INTO app_settings (key, value, category, description, is_secret)

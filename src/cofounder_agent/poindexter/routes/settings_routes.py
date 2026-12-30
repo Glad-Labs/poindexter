@@ -32,6 +32,8 @@ from poindexter.utils.route_utils import get_database_dependency, get_site_confi
 
 logger = get_logger(__name__)
 
+_SECRET_MASK = "********"
+
 
 def _setting_attr(setting: Any, attr: str, default: Any = None) -> Any:
     """Safely get attribute from a setting (Pydantic model or dict).
@@ -241,8 +243,8 @@ async def list_settings(
             is_secret = bool(_setting_attr(setting, "is_secret", False)) or str(
                 raw_value
             ).startswith("enc:")
-            value = "********" if is_secret else raw_value
-            value_preview = "********" if is_secret else raw_value[:50]
+            value = _SECRET_MASK if is_secret else raw_value
+            value_preview = _SECRET_MASK if is_secret else raw_value[:50]
             items.append(
                 SettingResponse(
                     id=_setting_attr(setting, "id") or idx,
@@ -435,14 +437,18 @@ async def update_setting(
         if not existing:
             raise HTTPException(status_code=404, detail=f"Setting '{setting_id}' not found")
 
-        # Preserve existing values for fields not passed in the update.
-        # Use `is not None` so that the empty-string unset sentinel ("") is
-        # accepted as a deliberate write rather than treated as missing.
-        new_value = (
-            update_data.value
-            if update_data.value is not None
-            else _setting_attr(existing, "value", "")
-        )
+        # None means "not in the request" and keeps the stored value; "" is the
+        # unset sentinel and is written. `existing` can't supply a kept value:
+        # it holds the mask for a secret, and writing that back destroyed the
+        # secret when only its description was edited.
+        if (
+            update_data.value == _SECRET_MASK
+            and _setting_attr(existing, "value", "") == _SECRET_MASK
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{_SECRET_MASK}' is how a secret is displayed, not a value for it",
+            )
         new_description = (
             update_data.description
             if update_data.description is not None
@@ -458,7 +464,7 @@ async def update_setting(
 
         success = await db_service.set_setting(
             key=setting_id,
-            value=new_value,
+            value=update_data.value,
             category=existing_category_str,
             display_name=existing_display_name,
             description=new_description,

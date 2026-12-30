@@ -24,6 +24,7 @@ import pytest_asyncio
 from click.testing import CliRunner
 
 from poindexter.cli.settings import settings_group
+from poindexter.plugins.secrets import get_secret
 from poindexter.services.settings_categories import resolve_category
 
 pytestmark = [
@@ -272,3 +273,21 @@ async def test_secret_new_row_is_filed_under_secrets_by_default(
     assert row["is_secret"] is True
     assert row["category"] == "secrets"
     assert "category=secrets" in result.output
+
+
+async def test_a_secret_row_is_encrypted_even_without_the_secret_flag(
+    test_pool, test_dsn, _pgcrypto,
+) -> None:
+    """Forgetting --secret stored the new value in the clear and printed it."""
+    key = f"{_PREFIX}secret_no_flag"
+    await _seed(test_pool, key, category="pipeline", description="Seeded description")
+    async with test_pool.acquire() as conn:
+        await conn.execute("UPDATE app_settings SET is_secret = TRUE WHERE key = $1", key)
+
+    result = await _settings_set(test_dsn, key, "s3cr3t")
+
+    assert result.exit_code == 0, result.output
+    assert "s3cr3t" not in result.output
+    async with test_pool.acquire() as conn:
+        assert (await _row(test_pool, key))["value"].startswith("enc:v1:")
+        assert await get_secret(conn, key) == "s3cr3t"

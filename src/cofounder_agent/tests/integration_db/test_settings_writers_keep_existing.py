@@ -31,6 +31,7 @@ from __future__ import annotations
 import pytest
 import pytest_asyncio
 
+from poindexter.plugins.secrets import ensure_pgcrypto, get_secret
 from poindexter.services.admin_db import AdminDatabase
 from poindexter.services.settings_categories import resolve_category
 from poindexter.services.settings_service import SettingsService
@@ -41,6 +42,18 @@ pytestmark = [
 ]
 
 _PREFIX = "qa_writers_probe_"
+
+
+@pytest_asyncio.fixture(loop_scope="session", autouse=True)
+async def _pgcrypto(test_pool, monkeypatch):
+    monkeypatch.setenv("POINDEXTER_SECRET_KEY", "integration-db-test-key")
+    async with test_pool.acquire() as conn:
+        await ensure_pgcrypto(conn)
+
+
+async def _decrypted(pool, key: str) -> str | None:
+    async with pool.acquire() as conn:
+        return await get_secret(conn, key)
 
 
 @pytest_asyncio.fixture(loop_scope="session", autouse=True)
@@ -113,7 +126,8 @@ async def test_set_never_unsecrets_a_secret_row_when_is_secret_is_omitted(
     await SettingsService(test_pool).set(key, "new-value")
 
     row = await _row(test_pool, key)
-    assert row["value"] == "new-value"
+    assert row["value"].startswith("enc:v1:")
+    assert await _decrypted(test_pool, key) == "new-value"
     assert row["is_secret"] is True
     assert row["category"] == "pipeline"
     assert row["description"] == "Seeded description"
@@ -226,3 +240,38 @@ async def test_set_setting_omitted_category_still_defers_to_the_resolver(
     assert await AdminDatabase(test_pool).set_setting(key, "v") is True
 
     assert (await _row(test_pool, key))["category"] == "quality"
+
+
+async def test_set_setting_encrypts_a_new_value_for_a_secret(test_pool) -> None:
+    """`PUT /api/settings/{key}` lands here for the console and the MCP tool."""
+    key = f"{_PREFIX}secret_put"
+    await _seed(test_pool, key, is_secret=True)
+
+    assert await AdminDatabase(test_pool).set_setting(key, "s3cr3t") is True
+
+    row = await _row(test_pool, key)
+    assert row["value"].startswith("enc:v1:")
+    assert row["is_secret"] is True
+    assert await _decrypted(test_pool, key) == "s3cr3t"
+
+
+async def test_set_setting_can_clear_a_secret(test_pool) -> None:
+    key = f"{_PREFIX}secret_clear"
+    await _seed(test_pool, key, is_secret=True)
+    assert await AdminDatabase(test_pool).set_setting(key, "") is True
+    assert (await _row(test_pool, key))["value"] == ""
+
+
+async def test_set_setting_without_a_value_keeps_the_rows_value(test_pool) -> None:
+    """Editing only a secret's description used to store the display mask over
+    the secret, because the route wrote back the masked value it had read."""
+    key = f"{_PREFIX}description_only"
+    await _seed(test_pool, key, is_secret=True)
+    before = (await _row(test_pool, key))["value"]
+
+    ok = await AdminDatabase(test_pool).set_setting(key, None, description="New text")
+
+    assert ok is True
+    row = await _row(test_pool, key)
+    assert row["value"] == before
+    assert row["description"] == "New text"

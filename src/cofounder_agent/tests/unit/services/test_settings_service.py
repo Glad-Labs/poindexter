@@ -22,6 +22,7 @@ def _make_pool(rows=None):
     mock_conn = MagicMock()
     mock_conn.fetch = AsyncMock(return_value=rows)
     mock_conn.execute = AsyncMock(return_value="DELETE 1")
+    mock_conn.fetchval = AsyncMock(return_value=False)  # is_secret, looked up by set()
     mock_conn.__aenter__ = AsyncMock(return_value=mock_conn)
     mock_conn.__aexit__ = AsyncMock(return_value=None)
 

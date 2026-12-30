@@ -506,19 +506,24 @@ class TestUpdateSetting:
         # Use explicit key lookup — avoid `or` which would treat "" as falsy
         assert call_kwargs.kwargs["description"] == ""
 
-    def test_none_value_falls_back_to_existing(self):
-        """Omitting 'value' from the payload (None default) should still fall
-        back to the existing value — the is-not-None fix must not break this."""
+    def test_an_omitted_value_is_passed_on_as_keep(self):
+        """The value just read can't be written back: for a secret it is the
+        display mask, and saving that destroyed the secret."""
         mock_db = _make_settings_db()
         mock_db.get_setting = AsyncMock(return_value=SETTING_DICT)
         client = TestClient(_build_app(mock_db))
         resp = client.put("/api/settings/log_level", json={"description": "updated desc"})
         assert resp.status_code == 200
         call_kwargs = mock_db.set_setting.call_args
-        # value should be the existing "debug", not empty/None
-        assert call_kwargs.kwargs.get("value") == "debug" or (
-            call_kwargs[0] and call_kwargs[0][1] == "debug"
-        )
+        assert call_kwargs.kwargs["value"] is None
+
+    def test_the_display_mask_is_refused_as_a_secrets_value(self):
+        mock_db = _make_settings_db()
+        mock_db.get_setting = AsyncMock(return_value={**SETTING_DICT, "value": "********"})
+        client = TestClient(_build_app(mock_db))
+        resp = client.put("/api/settings/some_token", json={"value": "********"})
+        assert resp.status_code == 400
+        mock_db.set_setting.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

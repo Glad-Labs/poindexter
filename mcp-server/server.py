@@ -963,7 +963,7 @@ async def set_setting(key: str, value: str) -> str:
     result = await _api("PUT", f"/api/settings/{bare_key}", {"value": value})
     if "error" in result:
         return f"Failed to update {bare_key}: {_api_error(result)}"
-    return f"Updated: {bare_key} = {value}"
+    return f"Updated: {bare_key} = {result.get('value', value)}"
 
 
 @mcp.tool()

@@ -19,13 +19,13 @@ def _run(coro):
 
 
 async def _fetch_existing_row(conn: Any, key: str) -> Any:
-    """The ``key`` + ``category`` of an existing ``app_settings`` row, or None.
+    """The ``key``, ``category`` and ``is_secret`` of an existing ``app_settings`` row, or None.
 
     One lookup shared by both ``settings set`` paths (plain and ``--secret``)
     so each can tell an update from a create before it writes.
     """
     return await conn.fetchrow(
-        "SELECT key, category FROM app_settings WHERE key = $1",
+        "SELECT key, category, is_secret FROM app_settings WHERE key = $1",
         key,
     )
 
@@ -123,6 +123,9 @@ def settings_list(
             click.echo(f"Error: {e}", err=True)
             sys.exit(1)
 
+        for r in items:
+            if r.get("is_secret"):
+                r["value"] = "(encrypted)"
         if json_output:
             click.echo(json.dumps(items, indent=2, default=str))
             return
@@ -143,7 +146,7 @@ def settings_list(
         for r in items:
             status_color = "white" if r.get("is_active") else "bright_black"
             active_flag = "" if r.get("is_active") else "  [DISABLED]"
-            value = "(encrypted)" if r.get("is_secret") else (r.get("value") or "")
+            value = r.get("value") or ""
             category = r.get("category", "?")
             key_name = r.get("key", "?")
             click.secho(
@@ -470,9 +473,11 @@ def settings_set(
         return
 
     async def _upsert() -> bool:
+        """Write the row; True when it is a secret."""
         import asyncpg
 
-        from poindexter.cli._bootstrap import resolve_dsn
+        from poindexter.cli._bootstrap import ensure_secret_key, resolve_dsn
+        from poindexter.plugins.secrets import encrypt_if_secret
 
         dsn = resolve_dsn()
         conn = await asyncpg.connect(dsn)
@@ -539,6 +544,14 @@ def settings_set(
             # Case D (regular case): bare key with existing row → update.
             # Or bare key + --allow-new + no existing row → create.
             #
+            # A row already marked secret keeps its value encrypted, with or
+            # without --secret.
+            is_secret = bool(existing_row is not None and existing_row.get("is_secret"))
+            stored = value
+            if is_secret:
+                ensure_secret_key()
+                stored = await encrypt_if_secret(conn, canonical_key, value)
+
             # One statement decides every combination, so nothing depends on
             # the lookup above (which exists only for the guards):
             #
@@ -566,22 +579,23 @@ def settings_set(
                     updated_at  = NOW()
                 """,
                 canonical_key,
-                value,
+                stored,
                 category,
                 description,
                 resolve_category(canonical_key),
             )
-            return True
+            return is_secret
         finally:
             await conn.close()
 
     try:
-        _run(_upsert())
+        is_secret = _run(_upsert())
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
 
-    click.secho(f"Updated: {canonical_key} = {value}", fg="green")
+    shown = "(encrypted)" if is_secret else value
+    click.secho(f"Updated: {canonical_key} = {shown}", fg="green")
 
 
 # ---------------------------------------------------------------------------
