@@ -498,6 +498,10 @@ the copies you kept.
 http://localhost:3000 → Administration → Service accounts → the account → Add
 token. Then the generic procedure, and delete the old token there.
 
+The account needs the **Editor** role if you use `poindexter alerts`: the brain
+creates and deletes those rules in Grafana with this token, and a Viewer token
+gets HTTP 403.
+
 ---
 
 ### Local services

@@ -207,26 +207,32 @@ def _sync_pool(rows, hashes):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [204, 404])
-async def test_a_rule_turned_off_is_removed_from_grafana(grafana, status) -> None:
+@pytest.mark.parametrize("statuses_by_method, methods", [
+    ({"DELETE": 204}, ["GET", "DELETE"]),
+    ({"DELETE": 404}, ["GET", "DELETE"]),
+    # Not there: nothing to delete, so a read-only token is enough.
+    ({"GET": 404, "DELETE": 403}, ["GET"]),
+])
+async def test_a_rule_turned_off_is_removed_from_grafana(grafana, statuses_by_method, methods) -> None:
     from poindexter.brain.alert_sync import sync_alert_rules
 
     calls, statuses = grafana
-    statuses["DELETE"] = status
+    statuses.update(statuses_by_method)
     pool = _sync_pool([], {"Old Rule": "h"})
     summary = await sync_alert_rules(pool)
-    assert [m for m, _ in calls] == ["DELETE"]
+    assert [m for m, _ in calls] == methods
     assert calls[0][1].endswith(f"/alert-rules/{_rule_uid('Old Rule')}")
     assert summary["rules_removed"] == 1
     assert pool.execute.await_args.args[1] == "hash:Old Rule"
 
 
 @pytest.mark.asyncio
-async def test_a_refused_removal_is_tried_again(grafana) -> None:
+@pytest.mark.parametrize("status", [403, 500])
+async def test_a_refused_removal_is_tried_again(grafana, status) -> None:
     from poindexter.brain.alert_sync import sync_alert_rules
 
     calls, statuses = grafana
-    statuses["DELETE"] = 500
+    statuses["DELETE"] = status
     pool = _sync_pool([], {"Old Rule": "h"})
     summary = await sync_alert_rules(pool)
     assert (summary["rules_removed"], summary["rules_failed"]) == (0, 1)

@@ -403,10 +403,21 @@ async def _push_rule(
 
 
 async def _retract_rule(pool, base_url: str, token: str, name: str) -> tuple[bool, str]:
-    """Delete one pushed rule from Grafana and forget its hash."""
-    status, body = _http_request(
-        "DELETE", f"{base_url}/api/v1/provisioning/alert-rules/{_rule_uid(name)}", token,
-    )
+    """Delete one pushed rule from Grafana and forget its hash.
+
+    Looks first: Grafana answers a delete it may not do with 403 even when the
+    rule is not there, so with a read-only token a rule that was long gone
+    failed on every sync.
+    """
+    url = f"{base_url}/api/v1/provisioning/alert-rules/{_rule_uid(name)}"
+    status, body = _http_request("GET", url, token)
+    if status != 404:
+        status, body = _http_request("DELETE", url, token)
+    if status in (401, 403):
+        return False, (
+            f"HTTP {status}: Grafana still runs this rule and grafana_api_token "
+            "may not delete it (the service account needs the Editor role)"
+        )
     if not (200 <= status < 300 or status == 404):
         return False, f"HTTP {status}: {body[:200]}"
     await pool.execute(
