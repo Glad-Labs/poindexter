@@ -19,6 +19,7 @@ from fastapi import FastAPI
 
 from poindexter.routes.oauth_routes import authorization_router
 from poindexter.services.auth.oauth_issuer import hash_refresh_token, signing_key, verify_token
+from poindexter.services.auth.oauth_provider import PoindexterOAuthProvider
 from poindexter.services.site_config import SiteConfig
 from poindexter.utils.rate_limiter import limiter
 from poindexter.utils.route_utils import get_database_dependency, get_site_config_dependency
@@ -188,3 +189,15 @@ async def test_none_is_issued_where_it_is_off_or_not_granted(connector, test_poo
     assert await test_pool.fetchval(
         "SELECT count(*) FROM oauth_refresh_tokens WHERE client_id = $1", client_id,
     ) == 0
+
+
+async def test_is_active_follows_registration_and_revocation(connector, test_pool):
+    """`auth mint-grafana-token` asks this before signing for a stored client."""
+    provider = PoindexterOAuthProvider(test_pool)
+    await connector("activity")
+    assert await provider.is_active("pdx_test_activity")
+    await test_pool.execute(
+        "UPDATE oauth_clients SET revoked_at = NOW() WHERE client_id = 'pdx_test_activity'"
+    )
+    assert not await provider.is_active("pdx_test_activity")
+    assert not await provider.is_active("pdx_never_registered")

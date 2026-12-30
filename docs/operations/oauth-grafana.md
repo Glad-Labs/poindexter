@@ -57,11 +57,10 @@ To stop new tokens for that client:
 ```bash
 poindexter auth list-clients | grep grafana-alerts
 poindexter auth revoke-client --client-id pdx_<the id>
-poindexter settings set grafana_oauth_client_id "" --secret
-poindexter settings set grafana_oauth_client_secret "" --secret
 ```
 
-and run the two setup commands again.
+and run the two setup commands again. The first one sees that the client is
+revoked and registers a new one.
 
 ## Troubleshooting
 

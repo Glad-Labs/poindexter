@@ -161,6 +161,15 @@ class PoindexterOAuthProvider(OAuthAuthorizationServerProvider[
             return None
         return self._row_to_client(row, row["client_secret_plain"])
 
+    async def is_active(self, client_id: str) -> bool:
+        """True when the client is registered and has not been revoked."""
+        async with self._pool.acquire() as conn:
+            return bool(await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM oauth_clients "
+                "WHERE client_id = $1 AND revoked_at IS NULL)",
+                client_id,
+            ))
+
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         """RFC 7591 Dynamic Client Registration.
 

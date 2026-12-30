@@ -233,60 +233,52 @@ keeps some for months.
 
 ### OAuth client secrets
 
-**Lives in.** `app_settings.<consumer>_oauth_client_id` /
-`app_settings.<consumer>_oauth_client_secret` (encrypted, `is_secret=true`).
-One pair per consumer (`cli`, `mcp`, `mcp_gladlabs`, `brain`, `scripts`,
-`openclaw`).
+**Lives in.** `app_settings.<consumer>_oauth_client_id` and
+`app_settings.<consumer>_oauth_client_secret` (encrypted). One pair per consumer:
+`cli`, `mcp`, `mcp_gladlabs`, `brain`, `scripts`, `openclaw` and `grafana`.
 
-**Used for.** OAuth 2.1 Client Credentials Grant — every consumer mints
-short-lived JWTs by hitting `POST /token` with its client_id +
-client_secret. The legacy static-Bearer plumbing
-(`POINDEXTER_KEY` / `GLADLABS_KEY` / `app_settings.api_token` /
-`app_settings.api_auth_token`) was removed in
-Glad-Labs/poindexter#249 (2026-05-05).
+**Used for.** Signing in to the worker's API. Each consumer trades its id and
+secret for a token at `POST /token`. A token lasts 60 minutes, except Grafana's.
 
-**Procedure.** The migrate commands rotate the client_secret atomically and
-push the new value into the consumer's config file (`~/.claude.json`,
-`~/.openclaw/openclaw.json`, `~/.poindexter/bootstrap.toml`, etc.).
+**Procedure.** There is no in-place change. A `migrate-*` command registers a
+**new** client and stores its id and secret in `app_settings`. The old client
+keeps working until you revoke it.
 
 ```bash
-# Rotate one consumer
+# 1. Note the id of the client you are replacing
+poindexter auth list-clients
+
+# 2. Register its replacement (the one you need)
 poindexter auth migrate-cli            # CLI
 poindexter auth migrate-mcp            # public MCP server
 poindexter auth migrate-mcp-gladlabs   # operator MCP server
 poindexter auth migrate-brain          # brain daemon
-poindexter auth migrate-scripts        # ad-hoc scripts client
-poindexter auth migrate-openclaw       # OpenClaw bridge
+poindexter auth migrate-scripts        # scripts; also writes bootstrap.toml
+poindexter auth migrate-openclaw       # OpenClaw; prints two lines to paste into its config
 
-# Or rotate the token Grafana sends its alerts to the worker with
-poindexter auth mint-grafana-token
+# 3. Restart what uses it, so it reads the new pair
+docker restart poindexter-brain-daemon          # brain
+docker restart poindexter-pipeline-bot          # scripts
+sudo systemctl restart poindexter-mcp-http      # mcp
+# Restart Claude Desktop or Claude Code for a local MCP server.
 
-# Restart consumers so they re-read their configs
-docker restart poindexter-worker poindexter-brain-daemon
-# Restart Claude Desktop (and OpenClaw, if you use it) so they re-read their configs.
-sudo systemctl restart poindexter-mcp-http
+# 4. Check it (below), then shut the old one off
+poindexter auth revoke-client --client-id pdx_<the old id>
 ```
 
-**Verify.**
+Tokens the old client already holds keep working until they expire, so allow an
+hour. Grafana's lasts up to a year and has its own steps:
+[OAuth tokens for Grafana alert webhooks](oauth-grafana.md).
+
+**Verify.** `poindexter auth list-clients` shows when each client last asked for a
+token: the new one should have a recent `LAST USE`. For the CLI, any command that
+goes through the API proves it:
 
 ```bash
-# The CLI signs every API call with its own OAuth client, so any
-# API-backed command proves the rotated client works end to end:
 poindexter tasks list --limit 1
-
-# For a raw curl call, mint a JWT from a client's id + secret
-# (`register-client` and the `migrate-*` commands print them once):
-JWT=$(poindexter auth mint-token --client-id "<client_id>" --client-secret "<client_secret>")
-curl -sH "Authorization: Bearer $JWT" http://localhost:8002/api/health \
-  -o /dev/null -w "%{http_code}\n"
-# Expected: 200
-
-# An old (pre-rotation) JWT or an unprovisioned client should 401
 ```
 
-**Reference.** Consumer wiring lives in `services/auth/oauth_client.py`
-and `poindexter/cli/auth.py`. The umbrella OAuth migration is umbrella issue
-Glad-Labs/poindexter#241.
+**Reference.** `poindexter/cli/auth.py` and `poindexter/services/auth/`.
 
 ---
 

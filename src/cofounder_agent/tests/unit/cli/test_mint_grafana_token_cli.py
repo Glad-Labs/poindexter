@@ -44,6 +44,16 @@ def _make_fake_pool(secret_returns: dict[str, str | None]):
     return pool
 
 
+@pytest.fixture(autouse=True)
+def _stored_client_is_active():
+    """The stored client is in good standing unless a test says otherwise."""
+    with patch(
+        "poindexter.services.auth.oauth_provider.PoindexterOAuthProvider.is_active",
+        new=AsyncMock(return_value=True),
+    ) as is_active:
+        yield is_active
+
+
 def _make_fake_claims(client_id: str, scopes: list[str], ttl_seconds: int):
     """Build a fake TokenClaims-shaped object for issue_token mocks."""
     import time
@@ -242,6 +252,33 @@ class TestMintGrafanaHappyPath:
         # The reuse branch wording.
         assert "existing" in result.output.lower()
         assert "30d" in result.output
+
+    def test_a_revoked_client_is_replaced_not_signed_for(self, _stored_client_is_active):
+        from poindexter.cli import auth as auth_mod
+
+        _stored_client_is_active.return_value = False
+        signed_for: list[str] = []
+
+        def _issue(client_id, scopes, ttl_seconds):
+            signed_for.append(client_id)
+            return "new.jwt.token", _make_fake_claims(client_id, scopes, ttl_seconds)
+
+        with patch.object(
+            auth_mod, "_provision_consumer_client",
+            new=AsyncMock(return_value=("pdx_new", "secret")),
+        ) as provision, patch.object(
+            auth_mod, "ensure_secret_key", lambda: None,
+        ), patch.object(
+            auth_mod, "_pool", new=AsyncMock(return_value=_make_fake_pool({})),
+        ), patch(
+            "poindexter.plugins.secrets.get_secret", new=AsyncMock(return_value="pdx_revoked"),
+        ), patch("poindexter.services.auth.oauth_issuer.issue_token", side_effect=_issue):
+            result = CliRunner().invoke(auth_mod.auth_group, ["mint-grafana-token"])
+
+        assert result.exit_code == 0, result.output
+        provision.assert_awaited_once()
+        assert signed_for == ["pdx_new"]
+        assert "pdx_revoked is revoked" in result.output
 
     def test_too_short_ttl_rejected(self):
         from poindexter.cli import auth as auth_mod

@@ -234,14 +234,14 @@ def list_clients(include_revoked: bool) -> None:
             click.echo("(no oauth_clients rows)")
             return
 
-        header = f"{'CLIENT_ID':<24} {'NAME':<28} {'SCOPES':<32} {'CREATED':<12} {'LAST USE':<12} STATE"
+        header = f"{'CLIENT_ID':<36} {'NAME':<28} {'SCOPES':<32} {'CREATED':<12} {'LAST USE':<12} STATE"
         click.echo(header)
         click.echo("-" * len(header))
         for r in rows:
             scopes = " ".join(r["scopes"] or ())
             state = "revoked" if r["revoked_at"] else "active"
             click.echo(
-                f"{r['client_id']:<24} {r['name'][:27]:<28} "
+                f"{r['client_id']:<36} {r['name'][:27]:<28} "
                 f"{scopes[:31]:<32} {_format_age(r['created_at']):<12} "
                 f"{_format_age(r['last_used_at']):<12} {state}"
             )
@@ -745,16 +745,14 @@ def mint_grafana_token(ttl_str: str, scopes: str, name: str, persist: bool) -> N
     per rotation. See ``docs/operations/oauth-grafana.md`` for the full
     paste-into-Grafana walkthrough.
 
-    Idempotent in the sense that re-running mints a *new* JWT bound to
-    the same ``grafana-alerts`` client. The previous JWT keeps verifying
-    until its own ``exp`` elapses (or you ``revoke-client`` the underlying
-    OAuth client to invalidate everything bound to it on the next mint
-    cycle — outstanding JWTs continue verifying until they expire,
-    which is exactly the trade-off documented for #241).
+    Re-running mints a *new* JWT for the same ``grafana-alerts`` client. The
+    previous one keeps working until its own expiry: tokens are checked by
+    signature, so revoking the client does not stop one that already exists.
 
-    First call provisions the OAuth client + persists encrypted creds to
-    ``app_settings.grafana_oauth_client_id`` / ``_client_secret``. Subsequent
-    calls reuse those creds.
+    The first call registers the OAuth client and stores its credentials
+    encrypted in ``app_settings.grafana_oauth_client_id`` /
+    ``_client_secret``. Later calls reuse it, unless it has been revoked:
+    then a new client is registered in its place.
     """
     ensure_secret_key()
 
@@ -788,14 +786,24 @@ def mint_grafana_token(ttl_str: str, scopes: str, name: str, persist: bool) -> N
             InvalidScope,
             issue_token,
         )
+        from poindexter.services.auth.oauth_provider import PoindexterOAuthProvider
 
         pool = await _pool()
         try:
             async with pool.acquire() as conn:
                 client_id = await get_secret(conn, GRAFANA_CLIENT_ID_KEY)
 
+            # issue_token signs for any id it is given, so a revoked client
+            # has to be refused here or revoking it would change nothing.
+            if client_id and not await PoindexterOAuthProvider(pool).is_active(client_id):
+                click.echo(click.style(
+                    f"  {client_id} is revoked or no longer registered; "
+                    "registering a new client.", fg="yellow",
+                ))
+                client_id = ""
+
             if not client_id:
-                # First mint — provision the client.
+                # First mint, or the stored client is gone: provision one.
                 client_id, _client_secret = await _provision_consumer_client(
                     name=name,
                     scopes=scope_list,
@@ -978,9 +986,8 @@ def migrate_brain(name: str, scopes: str) -> None:
         click.echo(f"  client_id:      {client_id}")
         click.echo(f"  app_settings:   {BRAIN_CLIENT_ID_KEY} + {BRAIN_CLIENT_SECRET_KEY}")
         click.echo("")
-        click.echo("The brain will pick up the new credentials on its next")
-        click.echo("daemon restart (or call brain.oauth_client.oauth_client_from_pool")
-        click.echo("from a probe to use them inline).")
+        click.echo("The brain picks up the new credentials when it restarts:")
+        click.echo("  docker restart poindexter-brain-daemon")
 
     _run(_impl())
 
@@ -1131,8 +1138,7 @@ def migrate_scripts(name: str, scopes: str, no_bootstrap: bool) -> None:
         else:
             click.echo("  bootstrap.toml: write FAILED — see warning above")
         click.echo("")
-        click.echo("Migrated scripts (telegram-bot.py, discord-voice-bot.py,")
-        click.echo("daemon.py, ...) will use OAuth on next start. The legacy")
-        click.echo("static-Bearer fallback was removed in Phase 3 (#249).")
+        click.echo("Scripts that call the worker API (telegram-bot.py, daemon.py)")
+        click.echo("use the new client from their next start.")
 
     _run(_impl())
