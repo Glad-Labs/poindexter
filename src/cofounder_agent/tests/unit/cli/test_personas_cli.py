@@ -108,3 +108,14 @@ def test_portrait_stores_url_prompt_and_seed(harness):
     assert written["persona.presenter.portrait_url"] == "https://cdn/p.png"
     assert written["persona.presenter.portrait_seed"] == "21"
     assert written["persona.presenter.portrait_prompt"].startswith("Editorial")
+
+
+@pytest.mark.parametrize("args", [
+    ["set", "presentr", "voice_id", "bf_emma"], ["enable", "presentr"], ["disable", "presentr"],
+])
+def test_a_misspelt_slug_does_not_make_a_new_persona(harness, args):
+    _, settings = harness
+    out = CliRunner().invoke(cli.personas_group, args)
+    assert out.exit_code == 1
+    assert "no persona 'presentr'" in out.output
+    settings.set.assert_not_awaited()

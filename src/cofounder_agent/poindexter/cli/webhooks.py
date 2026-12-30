@@ -127,7 +127,7 @@ def webhooks_set_secret(name: str, value: str | None) -> None:
     Resolves the endpoint's ``secret_key_ref`` via the service, then stores
     the value there via the encrypted-at-rest pgcrypto path. If
     ``secret_key_ref`` is NULL, refuses — set it first
-    (``poindexter webhooks ... `` upsert, or the HTTP PUT).
+    (``PUT /api/data-plane/webhooks/NAME``).
     """
     if value is None:
         value = click.prompt(

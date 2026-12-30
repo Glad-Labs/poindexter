@@ -20,7 +20,7 @@ config.dry_run:      optional (default false) — count only, no delete
 
 - **Batched deletes** prevent long exclusive locks on large tables. The handler loops with `ctid`-keyed `DELETE` statements until a batch returns fewer rows than `batch_size`.
 - **Identifier validation** rejects anything non-alphanumeric in `table_name` / `age_column` at runtime. String interpolation is used to build SQL (asyncpg can't parameterize identifiers), but a malformed seed migration can't slip SQL injection through.
-- **Dry run** gives a count-only preview before enabling.
+- **Dry run** gives a count-only preview before enabling. `poindexter retention run NAME --dry-run` writes nothing, takes a disabled policy, and reports the count as `would_delete`. A policy whose handler has no dry run (`embeddings_collapse`) is listed as not run.
 
 ## Operator runbook
 

@@ -165,3 +165,83 @@ def test_rule_uid_is_deterministic() -> None:
 
 def test_rule_uid_differs_per_name() -> None:
     assert _rule_uid("Rule A") != _rule_uid("Rule B")
+
+
+# ---------------------------------------------------------------------------
+# sync_alert_rules — a rule that is off here must be off in Grafana
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def grafana(monkeypatch):
+    """Record the calls to Grafana; every settings read returns something usable."""
+    from poindexter.brain import alert_sync
+
+    calls: list[tuple[str, str]] = []
+
+    async def _setting(_pool, key, default=""):
+        return {"grafana_api_token": "t", "grafana_alert_folder_uid": "f"}.get(key, default)
+
+    def _http(method, url, _token, _body=None):
+        calls.append((method, url))
+        return calls_status.get(method, 200), ""
+
+    calls_status: dict[str, int] = {}
+    monkeypatch.setattr(alert_sync, "_get_setting", _setting)
+    monkeypatch.setattr(alert_sync, "_http_request", _http)
+    return calls, calls_status
+
+
+def _sync_pool(rows, hashes):
+    from unittest.mock import AsyncMock, MagicMock
+
+    pool = MagicMock()
+
+    async def _fetch(sql, *_args):
+        return rows if "alert_rules" in sql else [
+            {"attribute": f"hash:{n}", "value": h} for n, h in hashes.items()
+        ]
+
+    pool.fetch = _fetch
+    pool.execute = AsyncMock()
+    return pool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [204, 404])
+async def test_a_rule_turned_off_is_removed_from_grafana(grafana, status) -> None:
+    from poindexter.brain.alert_sync import sync_alert_rules
+
+    calls, statuses = grafana
+    statuses["DELETE"] = status
+    pool = _sync_pool([], {"Old Rule": "h"})
+    summary = await sync_alert_rules(pool)
+    assert [m for m, _ in calls] == ["DELETE"]
+    assert calls[0][1].endswith(f"/alert-rules/{_rule_uid('Old Rule')}")
+    assert summary["rules_removed"] == 1
+    assert pool.execute.await_args.args[1] == "hash:Old Rule"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_removal_is_tried_again(grafana) -> None:
+    from poindexter.brain.alert_sync import sync_alert_rules
+
+    calls, statuses = grafana
+    statuses["DELETE"] = 500
+    pool = _sync_pool([], {"Old Rule": "h"})
+    summary = await sync_alert_rules(pool)
+    assert (summary["rules_removed"], summary["rules_failed"]) == (0, 1)
+    pool.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force, pushed", [(False, 0), (True, 1)])
+async def test_force_pushes_an_unchanged_rule(grafana, force, pushed) -> None:
+    from poindexter.brain.alert_sync import sync_alert_rules
+
+    calls, _ = grafana
+    row = _make_row()
+    summary = await sync_alert_rules(
+        _sync_pool([row], {row["name"]: _hash_rule(row)}), base_url="http://localhost:3000", force=force,
+    )
+    assert summary["rules_synced"] == pushed
+    assert all(url.startswith("http://localhost:3000/") for _, url in calls)

@@ -24,7 +24,9 @@ cycles = 15 min). Cycle cadence is tunable via
 Drift detection: we hash ``(promql_query, threshold, duration, severity,
 labels_json, annotations_json)`` per rule and cache the hash in
 ``brain_knowledge`` under entity ``alert_sync``. Only rules whose hash
-changed (or that Grafana reports 404 for) get PUT to the API.
+changed get PUT to the API. A rule we pushed that is now disabled or deleted
+has a hash and no enabled row: it is deleted from Grafana, which would
+otherwise keep evaluating it and paging.
 
 Error handling: Grafana unreachable is logged at WARNING and skipped —
 the brain daemon keeps running. Each rule's sync is independent, so one
@@ -400,8 +402,28 @@ async def _push_rule(
     return False, f"HTTP {status}: {body[:200]}"
 
 
-async def sync_alert_rules(pool) -> dict[str, Any]:
+async def _retract_rule(pool, base_url: str, token: str, name: str) -> tuple[bool, str]:
+    """Delete one pushed rule from Grafana and forget its hash."""
+    status, body = _http_request(
+        "DELETE", f"{base_url}/api/v1/provisioning/alert-rules/{_rule_uid(name)}", token,
+    )
+    if not (200 <= status < 300 or status == 404):
+        return False, f"HTTP {status}: {body[:200]}"
+    await pool.execute(
+        "DELETE FROM brain_knowledge WHERE entity = 'alert_sync' AND attribute = $1",
+        f"hash:{name}",
+    )
+    return True, f"removed (HTTP {status})"
+
+
+async def sync_alert_rules(
+    pool, *, base_url: str | None = None, force: bool = False,
+) -> dict[str, Any]:
     """Read DB rules, compare to cached hashes, push changes to Grafana.
+
+    ``base_url`` overrides ``grafana_api_base_url`` (the CLI runs on the host,
+    where the container name does not resolve). ``force`` pushes unchanged
+    rules too, for a Grafana that lost its own database.
 
     Top-level entrypoint called by ``brain_daemon.run_cycle``. Returns a
     summary dict the caller can log or emit to ``brain_decisions``.
@@ -409,11 +431,12 @@ async def sync_alert_rules(pool) -> dict[str, Any]:
     Never raises: a failing sync is logged + reflected in the summary
     but never takes down the brain daemon.
     """
-    summary = {
+    summary: dict[str, Any] = {
         "enabled": False,
         "rules_total": 0,
         "rules_synced": 0,
         "rules_unchanged": 0,
+        "rules_removed": 0,
         "rules_failed": 0,
         "error": None,
     }
@@ -458,7 +481,7 @@ async def sync_alert_rules(pool) -> dict[str, Any]:
         _empty_token_skips = 0
         _empty_token_alarm_at = 4
 
-    base_url = (await _get_setting(
+    base_url = (base_url or await _get_setting(
         pool, "grafana_api_base_url", "http://poindexter-grafana:3000"
     )).rstrip("/")
 
@@ -495,11 +518,28 @@ async def sync_alert_rules(pool) -> dict[str, Any]:
         return summary
 
     summary["rules_total"] = len(rows)
+    cached_hashes = await _load_rule_hashes(pool)
+
+    for name in sorted(cached_hashes.keys() - {r["name"] for r in rows}):
+        try:
+            ok, detail = await _retract_rule(pool, base_url, token, name)
+        except urllib.error.URLError as e:
+            summary["error"] = f"grafana unreachable: {e.reason}"
+            summary["rules_failed"] += 1
+            logger.warning(
+                "alert_sync: Grafana unreachable at %s (%s) — skipping this cycle",
+                base_url, e.reason,
+            )
+            return summary
+        except Exception as e:  # noqa: BLE001 — one rule must not stop the sync; retried next cycle
+            ok, detail = False, f"{type(e).__name__}: {e}"
+        summary["rules_removed" if ok else "rules_failed"] += 1
+        logger.log(logging.INFO if ok else logging.WARNING, "alert_sync: %s — %s", name, detail)
+
     if not rows:
         logger.info("alert_sync: no enabled alert_rules — nothing to push")
         return summary
 
-    cached_hashes = await _load_rule_hashes(pool)
 
     for row in rows:
         # asyncpg Record → dict so _hash_rule / rule_to_grafana_payload
@@ -507,7 +547,7 @@ async def sync_alert_rules(pool) -> dict[str, Any]:
         r = dict(row)
         name = r["name"]
         new_hash = _hash_rule(r)
-        if cached_hashes.get(name) == new_hash:
+        if not force and cached_hashes.get(name) == new_hash:
             summary["rules_unchanged"] += 1
             logger.debug("alert_sync: %s unchanged (hash %s)", name, new_hash[:8])
             continue

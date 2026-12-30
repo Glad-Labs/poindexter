@@ -209,6 +209,23 @@ async def wait_for_worker(
                 await asyncio.sleep(poll_s)
 
 
+def _transport_error(url: str | None, exc: httpx.TransportError) -> RuntimeError:
+    """What every command prints when the worker can't be reached.
+
+    Commands catch RuntimeError, so httpx's own error reached the operator as a
+    traceback. A timeout says so: the worker may still be doing the work.
+    """
+    if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout)):
+        return RuntimeError(
+            f"The worker at {url} took too long to answer. It may still be working "
+            "on the request, so check before running it again."
+        )
+    return RuntimeError(
+        f"The worker at {url} did not answer ({type(exc).__name__}). Is the stack "
+        "up? Check `docker ps` and `docker logs poindexter-worker`."
+    )
+
+
 class CredentialStoreUnreachable(RuntimeError):
     """The CLI could not reach the credential store (the app_settings DB)
     to read its OAuth client — distinct from the credentials being *absent*.
@@ -432,7 +449,11 @@ class WorkerClient:
         # wedged proxy surfaces as ``CredentialStoreUnreachable``.
         # Backwards-compat introspection: callers that read ``client.token``
         # continue to see a string.
-        self.token = await self._oauth.get_token()
+        try:
+            self.token = await self._oauth.get_token()
+        except httpx.TransportError as exc:
+            await self._oauth.aclose()
+            raise _transport_error(base_url, exc) from exc
 
         # Mirror the pre-migration httpx client setup so subcommand
         # code that drops to ``client._client.<method>`` keeps working
@@ -487,7 +508,10 @@ class WorkerClient:
         # it without a header here.
         headers = dict(kwargs.pop("headers", None) or {})
         headers.setdefault("Content-Type", "application/json")
-        return await self._oauth.request(method, path, headers=headers, **kwargs)
+        try:
+            return await self._oauth.request(method, path, headers=headers, **kwargs)
+        except httpx.TransportError as exc:
+            raise _transport_error(self.base_url, exc) from exc
 
     async def json_or_raise(self, resp: httpx.Response) -> Any:
         """Return parsed JSON on 2xx, otherwise raise a click-friendly error."""

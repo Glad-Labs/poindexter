@@ -125,6 +125,8 @@ async def _run_sync_cmd(as_json: bool) -> None:
 
     if as_json:
         click.echo(json.dumps(outcome.as_metrics(), indent=2))
+        if outcome.errors:
+            raise SystemExit(1)
         return
     click.echo(
         f"synced {outcome.subscriptions_seen} subscription(s): "
@@ -134,6 +136,8 @@ async def _run_sync_cmd(as_json: bool) -> None:
     )
     for err in outcome.errors:
         click.echo(f"ERROR: {err}", err=True)
+    if outcome.errors:
+        raise SystemExit(1)
 
 
 @pro_group.command("link")

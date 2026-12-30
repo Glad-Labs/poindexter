@@ -1,13 +1,12 @@
 """``poindexter publishers`` — operate on the declarative publishing_adapters table.
 
 Sibling of ``poindexter webhooks`` / ``taps`` / ``retention``. v1 ships
-list / show / enable / disable / set-secret / fire.
+list / show / enable / disable / set-secret.
 
 Thin adapter over :mod:`services.declarative_config_service` (#1522, epic
 #1340): config reads/writes go through the service. ``set-secret`` hands a
-connection to :mod:`plugins.secrets` (encrypted write); ``fire`` loads the row
-via the service then dispatches through the integrations registry. No raw
-config SQL or asyncpg connection lives here.
+connection to :mod:`plugins.secrets` (encrypted write). No raw config SQL or
+asyncpg connection lives here.
 """
 
 from __future__ import annotations
@@ -166,55 +165,14 @@ def publishers_set_secret(name: str, key: str, value: str | None) -> None:
     )
 
 
-@publishers_group.command("fire")
+@publishers_group.command("fire", hidden=True)
 @click.argument("name")
-@click.option("--text", default="poindexter test post — please ignore",
-              help="Body text for the test post.")
-@click.option("--url", default="https://gladlabs.io",
-              help="URL to attach to the post.")
+@click.option("--text", default="")
+@click.option("--url", default="")
 def publishers_fire(name: str, text: str, url: str) -> None:
-    """Trigger one publisher manually — the 'did I configure this right?' smoke test.
-
-    Loads the row via the service, ensures handlers are registered, dispatches
-    through the registry with a run-bound SiteConfig, prints the return dict.
-    """
-    async def _impl(pool):
-        from poindexter.cli._bootstrap import cli_site_config
-        from poindexter.services.integrations import registry
-        from poindexter.services.integrations.handlers import load_all
-        from poindexter.services.publishing_adapters_db import PublishingAdapterRow
-
-        load_all()  # idempotent — registry refuses duplicate registrations
-        # SiteConfig DI (#272): build a run-bound instance from the pool so the
-        # publishing dispatcher gets a real, DB-loaded config (adapters
-        # short-circuit when site_config is missing).
-        site_cfg = cli_site_config(pool)
-        try:
-            await site_cfg.load(pool)
-        except Exception:  # silent-ok: — keep the smoke test usable on partial bootstrap
-            pass
-
-        row = await dcs.get_row(pool, _SURFACE, name)
-        if row is None:
-            raise RuntimeError(f"no publisher named {name!r}")
-        pub = PublishingAdapterRow(
-            id=row["id"], name=row["name"], platform=row["platform"],
-            handler_name=row["handler_name"], credentials_ref=row.get("credentials_ref"),
-            enabled=bool(row["enabled"]), config=dict(row.get("config") or {}),
-            metadata=dict(row.get("metadata") or {}),
-        )
-        return await registry.dispatch(
-            "publishing", pub.handler_name,
-            {"text": text, "url": url},
-            site_config=site_cfg,
-            row=pub.as_dict(),
-            pool=None,
-        )
-
-    try:
-        result = run_service(_impl)
-    except Exception as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    fg = "green" if result.get("success") else "yellow"
-    click.secho(f"{name}: {result!r}", fg=fg)
+    """Retired: it sent text and a link, and every publisher left takes a video."""
+    raise click.ClickException(
+        f"{name}: the publishers left all upload a video, and this sent text and a link, "
+        "so it could only fail. A video goes out when you approve it "
+        "(`poindexter media approve`)."
+    )

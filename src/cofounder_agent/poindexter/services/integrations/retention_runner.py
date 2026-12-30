@@ -24,6 +24,13 @@ from poindexter.services.integrations import registry
 
 logger = logging.getLogger(__name__)
 
+#: Handlers that read ``config.dry_run``. A dry run never calls any other one:
+#: it would do its real deletes.
+DRY_RUN_HANDLERS = frozenset({
+    "checkpoint_prune", "downsample", "embeddings_orphan_prune",
+    "summarize_to_table", "ttl_prune",
+})
+
 
 @dataclass
 class PolicyResult:
@@ -33,6 +40,8 @@ class PolicyResult:
     deleted: int = 0
     summarized: int = 0
     error: str | None = None
+    #: Dry run only: what the handler said it would do, or why it was not asked.
+    detail: dict[str, Any] | None = None
 
 
 @dataclass
@@ -56,17 +65,28 @@ async def run_all(
     *,
     site_config: Any = None,
     only_names: list[str] | None = None,
+    dry_run: bool = False,
 ) -> RunSummary:
     """Execute every enabled retention policy once.
 
     Args:
         pool: asyncpg pool for row lookup + handler dispatch.
         site_config: SiteConfig (handlers that need external config).
-        only_names: restrict to these row names (CLI "run <name>" path).
+        only_names: restrict to these row names (CLI "run <name>" path). They
+            run now, whatever their ``min_interval_hours`` says.
+        dry_run: report what each policy would do and write nothing, not even
+            the row's run counters. The flag goes on the row in memory, so a
+            scheduled run at the same moment still deletes for real, and a
+            crash can't leave a policy switched off. A policy named here may
+            be disabled: this is how you check one before enabling it.
 
     Returns a :class:`RunSummary` describing per-policy outcomes.
     """
-    rows = await _load_enabled_policies(pool, only_names)
+    rows = (
+        await _load_enabled_policies(pool, only_names, include_disabled=True)
+        if dry_run and only_names
+        else await _load_enabled_policies(pool, only_names)
+    )
     results: list[PolicyResult] = []
     total_deleted = total_summarized = total_failed = 0
 
@@ -76,13 +96,23 @@ async def run_all(
         # Per-policy cadence throttle: skip if last run was within min_interval_hours.
         min_h = row.get("min_interval_hours")
         last_ran = row.get("last_run_at")
-        if min_h and last_ran:
+        if min_h and last_ran and not only_names and not dry_run:
             if last_ran.tzinfo is None:
                 last_ran = last_ran.replace(tzinfo=timezone.utc)
             next_due = last_ran + timedelta(hours=float(min_h))
             if datetime.now(timezone.utc) < next_due:
                 logger.debug("[retention-runner] %s: not due for %.0fh", name, min_h)
                 continue
+
+        if dry_run:
+            if row["handler_name"] not in DRY_RUN_HANDLERS:
+                results.append(PolicyResult(
+                    name=name, ok=True, duration_ms=0,
+                    detail={"not_run": f"{row['handler_name']} has no dry run"},
+                ))
+                continue
+            config = row.get("config")
+            row = {**row, "config": {**(config if isinstance(config, dict) else {}), "dry_run": True}}
 
         start = time.perf_counter()
         try:
@@ -101,6 +131,11 @@ async def run_all(
             )
             total_deleted += deleted
             total_summarized += summarized
+            if dry_run:
+                results.append(PolicyResult(
+                    name=name, ok=True, duration_ms=duration_ms, detail=dict(result),
+                ))
+                continue
             await _record_success(pool, row["id"], duration_ms, deleted, summarized)
             results.append(
                 PolicyResult(
@@ -116,7 +151,8 @@ async def run_all(
             duration_ms = int((time.perf_counter() - start) * 1000)
             total_failed += 1
             err = f"{type(exc).__name__}: {exc}"
-            await _record_failure(pool, row["id"], duration_ms, err)
+            if not dry_run:
+                await _record_failure(pool, row["id"], duration_ms, err)
             results.append(
                 PolicyResult(
                     name=name, ok=False, duration_ms=duration_ms, error=err,
@@ -135,7 +171,7 @@ async def run_all(
 
 
 async def _load_enabled_policies(
-    pool: Any, only_names: list[str] | None,
+    pool: Any, only_names: list[str] | None, *, include_disabled: bool = False,
 ) -> list[dict[str, Any]]:
     if pool is None:
         return []
@@ -144,10 +180,10 @@ async def _load_enabled_policies(
             rows = await conn.fetch(
                 """
                 SELECT * FROM retention_policies
-                 WHERE enabled = TRUE AND name = ANY($1::text[])
+                 WHERE (enabled = TRUE OR $2::boolean) AND name = ANY($1::text[])
               ORDER BY name
                 """,
-                only_names,
+                only_names, include_disabled,
             )
     else:
         async with pool.acquire() as conn:

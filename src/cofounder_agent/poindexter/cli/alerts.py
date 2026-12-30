@@ -13,9 +13,9 @@ under ``infrastructure/prometheus/alerts/`` can't: alert on arbitrary
 Postgres conditions (business tables, not just exported metrics).
 
 New rules default to ``enabled=false`` — review with ``poindexter alerts
-show`` and ``poindexter alerts sync`` (a one-off local dry run against
-your own eyes, not Grafana) before flipping them on, since ``enable``
-starts paging on the next sync cycle.
+show`` before flipping them on, since ``enable`` starts paging on the next
+sync cycle. ``disable`` and ``delete`` take the rule out of Grafana the same
+way.
 """
 
 from __future__ import annotations
@@ -156,7 +156,7 @@ def alerts_enable(name: str) -> None:
 @alerts_group.command("disable")
 @click.argument("name")
 def alerts_disable(name: str) -> None:
-    """Flip enabled=FALSE for one rule."""
+    """Flip enabled=FALSE for one rule — the next brain sync cycle removes it from Grafana."""
     _set_enabled(name, False)
 
 
@@ -184,9 +184,7 @@ def _set_enabled(name: str, enabled: bool) -> None:
 @alerts_group.command("delete")
 @click.argument("name")
 def alerts_delete(name: str) -> None:
-    """Delete one alert rule. Does not retract it from Grafana — it's orphaned
-    there until the next full resync overwrites the folder, or delete it by
-    hand in the Grafana UI."""
+    """Delete one alert rule — the next brain sync cycle removes it from Grafana."""
     try:
         deleted = run_service(lambda p: dcs.delete_row(p, _SURFACE, name))
     except Exception as e:
@@ -200,12 +198,22 @@ def alerts_delete(name: str) -> None:
 
 @alerts_group.command("sync")
 def alerts_sync() -> None:
-    """Push every enabled rule to Grafana immediately (what the brain daemon
-    does every grafana_alert_sync_interval_cycles cycles)."""
+    """Make Grafana match this table now: push every enabled rule, remove the rest.
+
+    The brain does this by itself every grafana_alert_sync_interval_cycles
+    cycles, for the rules that changed.
+    """
     async def _impl(pool):
         from poindexter.brain.alert_sync import sync_alert_rules
+        from poindexter.brain.docker_utils import hostside_service_url
+        from poindexter.brain.secret_reader import read_app_setting
 
-        return await sync_alert_rules(pool)
+        internal = "http://poindexter-grafana:3000"
+        url = await read_app_setting(pool, "grafana_api_base_url", default=internal)
+        return await sync_alert_rules(
+            pool, force=True,
+            base_url=hostside_service_url(url or internal, internal, "http://localhost:3000"),
+        )
 
     try:
         summary = run_service(_impl)
@@ -213,3 +221,5 @@ def alerts_sync() -> None:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     click.echo(json.dumps(summary, indent=2, default=str))
+    if summary["error"] or summary["rules_failed"]:
+        sys.exit(1)

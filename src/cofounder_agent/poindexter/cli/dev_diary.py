@@ -11,7 +11,7 @@ Subcommands:
   today's dev_diary. Multiple notes per day are allowed and
   concatenated in chronological order when the bundle assembles.
 - ``notes [--date YYYY-MM-DD] [--last N]`` — list recent operator
-  notes (default: today's notes).
+  notes (default: the last 10).
 - ``trigger`` — kick a fresh dev_diary task immediately, picking up
   whatever operator_notes are currently filed for today. Useful when
   you've just submitted a note and want to see how the post reads
@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import date, datetime
 from typing import Any
 
 import click
@@ -124,8 +125,8 @@ async def _run_note(text: str, mood: str | None, niche: str, as_json: bool) -> N
 
 @dev_diary_group.command("notes")
 @click.option(
-    "--date", "date_str", default=None,
-    help="Date filter YYYY-MM-DD (default: today).",
+    "--date", "date", default=None, type=click.DateTime(["%Y-%m-%d"]),
+    help="Only the notes filed for this day (YYYY-MM-DD).",
 )
 @click.option(
     "--last", "last_n", type=int, default=10,
@@ -135,17 +136,17 @@ async def _run_note(text: str, mood: str | None, niche: str, as_json: bool) -> N
     "--niche", "niche", default="dev_diary",
 )
 @click.option("--json", "as_json", is_flag=True)
-def cmd_notes(date_str: str | None, last_n: int, niche: str, as_json: bool) -> None:
-    """List operator notes — defaults to today's notes for dev_diary."""
-    asyncio.run(_run_notes(date_str, last_n, niche, as_json))
+def cmd_notes(date: datetime | None, last_n: int, niche: str, as_json: bool) -> None:
+    """List operator notes, newest first (the last 10 unless you say otherwise)."""
+    asyncio.run(_run_notes(date.date() if date else None, last_n, niche, as_json))
 
 
 async def _run_notes(
-    date_str: str | None, last_n: int, niche: str, as_json: bool,
+    note_date: date | None, last_n: int, niche: str, as_json: bool,
 ) -> None:
     pool = await _open_pool()
     async with pool.acquire() as conn:
-        if date_str:
+        if note_date:
             rows = await conn.fetch(
                 """
                 SELECT id, note_date, note, mood, created_at, created_by
@@ -153,7 +154,7 @@ async def _run_notes(
                  WHERE niche_slug = $1 AND note_date = $2::date
                  ORDER BY created_at ASC
                 """,
-                niche, date_str,
+                niche, note_date,
             )
         else:
             rows = await conn.fetch(

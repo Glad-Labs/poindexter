@@ -12,6 +12,7 @@ import asyncio
 import pathlib
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 
@@ -250,15 +251,17 @@ def test_retention_run_loads_handlers_before_dispatch():
     def _fake_load_all():
         calls.append("load_all")
 
-    async def _fake_run_all(pool, only_names=None):
+    async def _fake_run_all(pool, *, site_config, only_names=None, dry_run=False):
+        assert site_config is not None
         calls.append("run_all")
-        from poindexter.services.integrations.retention_runner import RunSummary
-        return RunSummary(policies=[], total_deleted=0, total_summarized=0, total_failed=0)
+        from poindexter.services.integrations.retention_runner import PolicyResult, RunSummary
+        return RunSummary(policies=[PolicyResult(name="x", ok=True, duration_ms=1)], total_deleted=0, total_summarized=0, total_failed=0)
 
     with (
         patch("poindexter.cli.retention.run_service", _fake_run_service),
         patch("poindexter.services.integrations.handlers.load_all", _fake_load_all),
         patch("poindexter.services.integrations.retention_runner.run_all", _fake_run_all),
+        patch("poindexter.cli._bootstrap.cli_site_config", lambda _pool: AsyncMock()),
     ):
         result = CliRunner().invoke(retention_group, ["run", "embeddings.collapse.claude_sessions"])
 
@@ -549,3 +552,33 @@ def test_publishers_set_secret_prefix_mismatch_errors():
         )
     assert result.exit_code == 1
     assert "prefix" in result.output
+
+
+@pytest.mark.parametrize("args, summary_kwargs, says", [
+    (["run", "ghost"], {"policies": [], "total_failed": 0}, "no enabled policy named 'ghost'"),
+    (["run"], {"policies": [], "total_failed": 1}, "total_failed"),
+])
+def test_retention_run_that_did_not_work_exits_1(args, summary_kwargs, says):
+    from poindexter.cli.retention import retention_group
+    from poindexter.services.integrations.retention_runner import RunSummary
+
+    summary = RunSummary(total_deleted=0, total_summarized=0, **summary_kwargs)
+    with (
+        patch("poindexter.cli.retention.run_service", _fake_run_service),
+        patch("poindexter.cli._bootstrap.cli_site_config", lambda _pool: AsyncMock()),
+        patch(
+            "poindexter.services.integrations.retention_runner.run_all",
+            AsyncMock(return_value=summary),
+        ),
+    ):
+        result = CliRunner().invoke(retention_group, args)
+    assert result.exit_code == 1
+    assert says in result.output
+
+
+def test_publishers_fire_says_it_is_retired():
+    from poindexter.cli.publishers import publishers_group
+
+    result = CliRunner().invoke(publishers_group, ["fire", "youtube_main"])
+    assert result.exit_code == 1
+    assert "media approve" in result.output

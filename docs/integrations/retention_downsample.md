@@ -51,7 +51,7 @@ Column names must match the `as` names in `aggregations`. With `group_by`, the u
 ## Operator runbook
 
 ```
-poindexter retention run gpu_metrics --dry-run   # how many rows would be rolled up
+poindexter retention run gpu_metrics --dry-run   # how many rows would be rolled up (would_affect)
 poindexter retention run gpu_metrics             # run it now
 poindexter retention show gpu_metrics            # the rule and the last run
 ```

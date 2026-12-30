@@ -40,6 +40,19 @@ def _settings_service(pool: Any) -> Any:
     return SettingsService(pool)
 
 
+def _update_existing(slug: str, fields: dict[str, Any]) -> dict[str, str]:
+    """Write ``fields`` on a persona that exists. A typo'd slug used to make a new one."""
+    async def _run(pool: Any) -> dict[str, str]:
+        if ps.get_persona(await _site_config(pool), slug) is None:
+            raise ps.PersonaError(f"no persona {slug!r} — create it first")
+        return await ps.upsert_persona(_settings_service(pool), slug, fields)
+
+    try:
+        return run_service(_run)
+    except ps.PersonaError as e:
+        raise click.ClickException(str(e)) from e
+
+
 def _fail(message: str) -> None:
     raise click.ClickException(message)
 
@@ -129,10 +142,7 @@ def personas_create(slug: str, **fields: str) -> None:
 @click.argument("value")
 def personas_set(slug: str, field: str, value: str) -> None:
     """Set one field (validated): voice_id, style_policy, enabled, ..."""
-    try:
-        stored = run_service(lambda pool: ps.upsert_persona(_settings_service(pool), slug, {field: value}))
-    except ps.PersonaError as e:
-        _fail(str(e))
+    stored = _update_existing(slug, {field: value})
     click.echo(f"{ps.persona_key(slug, field)} = {stored[field]!r}")
 
 
@@ -140,7 +150,7 @@ def personas_set(slug: str, field: str, value: str) -> None:
 @click.argument("slug")
 def personas_enable(slug: str) -> None:
     """Enable a persona."""
-    run_service(lambda pool: ps.upsert_persona(_settings_service(pool), slug, {"enabled": "true"}))
+    _update_existing(slug, {"enabled": "true"})
     click.echo(f"persona {slug}: enabled")
 
 
@@ -148,7 +158,7 @@ def personas_enable(slug: str) -> None:
 @click.argument("slug")
 def personas_disable(slug: str) -> None:
     """Disable a persona (resolution falls back to no persona, never another)."""
-    run_service(lambda pool: ps.upsert_persona(_settings_service(pool), slug, {"enabled": "false"}))
+    _update_existing(slug, {"enabled": "false"})
     click.echo(f"persona {slug}: disabled")
 
 

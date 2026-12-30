@@ -128,6 +128,12 @@ async def embeddings_orphan_prune(
     batch_size = int(config.get("batch_size") or _DEFAULT_BATCH_SIZE)
 
     async with pool.acquire() as conn:
+        if config.get("dry_run", False):
+            orphans = int(await conn.fetchval(_ORPHAN_COUNT_SQL[source_table]) or 0)
+            return {
+                "dry_run": True, "would_delete": min(orphans, batch_size),
+                "orphans": orphans, "deleted": 0,
+            }
         deleted = await handler_fn(conn, batch_size)
 
     logger.info(

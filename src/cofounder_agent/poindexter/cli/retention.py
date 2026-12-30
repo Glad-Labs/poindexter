@@ -3,8 +3,7 @@
 Thin adapter over :mod:`services.declarative_config_service` (#1522, epic
 #1340): list / show / enable / disable read & write config through the
 service; ``run`` delegates to :func:`services.integrations.retention_runner.run_all`.
-The ``--dry-run`` toggle flips ``config.dry_run`` for this invocation via the
-service (set → run → revert), so no raw SQL or asyncpg connection lives here.
+No raw SQL or asyncpg connection lives here.
 """
 
 from __future__ import annotations
@@ -111,53 +110,31 @@ def _set_enabled(name: str, enabled: bool) -> None:
     click.secho(f"{name}: {state}", fg="green" if enabled else "yellow")
 
 
-async def _set_dry_run(pool, targets: list[str], on: bool) -> None:
-    """Toggle ``config.dry_run`` on each named policy via the service."""
-    for name in targets:
-        row = await dcs.get_row(pool, _SURFACE, name)
-        if row is None:
-            continue
-        config = dict(row.get("config") or {})
-        if on:
-            config["dry_run"] = True
-        else:
-            config.pop("dry_run", None)
-        await dcs.upsert_row(pool, _SURFACE, {**row, "config": config})
-
-
 @retention_group.command("run")
 @click.argument("name", required=False)
-@click.option("--dry-run", is_flag=True, help="Handlers that support it will count without deleting.")
+@click.option("--dry-run", is_flag=True, help="Report what would be deleted; change nothing.")
 def retention_run(name: str | None, dry_run: bool) -> None:
     """Invoke the retention runner immediately.
 
-    Without NAME: runs every enabled policy.
-    With NAME: runs just that policy (requires enabled=TRUE).
+    Without NAME: runs every enabled policy that is due.
+    With NAME: runs just that policy, due or not (it must be enabled).
 
-    --dry-run temporarily sets config.dry_run=true on the matched policies for
-    this invocation only (set → run → revert). The flag is NOT persisted.
+    --dry-run writes nothing. It also takes a disabled NAME, so you can check a
+    policy before enabling it. A policy whose handler has no dry run is listed
+    as not run.
     """
     async def _impl(pool):
+        from poindexter.cli._bootstrap import cli_site_config
         from poindexter.services.integrations import retention_runner
         from poindexter.services.integrations.handlers import load_all
 
         load_all()  # idempotent — registry refuses duplicate registrations
-
-        targets: list[str] = []
-        if dry_run:
-            if name:
-                targets = [name]
-            else:
-                rows = await dcs.list_rows(pool, _SURFACE, filters={"enabled": True})
-                targets = [r["name"] for r in rows]
-            await _set_dry_run(pool, targets, on=True)
-        try:
-            return await retention_runner.run_all(
-                pool, only_names=[name] if name else None,
-            )
-        finally:
-            if dry_run:
-                await _set_dry_run(pool, targets, on=False)
+        site_config = cli_site_config(pool)
+        await site_config.load(pool)
+        return await retention_runner.run_all(
+            pool, site_config=site_config,
+            only_names=[name] if name else None, dry_run=dry_run,
+        )
 
     try:
         summary = run_service(_impl)
@@ -165,7 +142,12 @@ def retention_run(name: str | None, dry_run: bool) -> None:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
 
+    if name and not summary.policies:
+        click.echo(f"(no {'' if dry_run else 'enabled '}policy named {name!r})", err=True)
+        sys.exit(1)
     click.echo(json.dumps(summary.to_dict(), indent=2, default=str))
+    if summary.total_failed:
+        sys.exit(1)
 
 
 def _coerce(v: str) -> bool | int | float | str:

@@ -72,7 +72,7 @@ def qa_gates_list(state: str, stage: str) -> None:
     # The generic service orders by the key column; QA gates read in
     # execution_order, so sort here for display.
     rows.sort(key=lambda r: (r.get("execution_order", 0), r.get("name", "")))
-    render_table(rows, _COLUMNS, empty="(no qa_gates rows — run migrations 0093/0094)")
+    render_table(rows, _COLUMNS, empty="(no qa_gates rows match)")
     _warn_master_switch_conflicts()
 
 
