@@ -428,8 +428,9 @@ Three limits:
 - **New pipeline runs use the pinned code at once.** A run already in progress keeps
   what it loaded.
 - **While the timer is stopped, nothing deploys.** The brain alerts after
-  `deploy_sync_max_age_minutes` (35), and again when the clone is several commits behind `main`.
-  Both are expected during a pin.
+  `deploy_sync_max_age_minutes` (35), and again when the clone is several commits
+  behind `main` and the oldest of them has waited `branch_drift_deploy_grace_minutes`
+  (240). Both are expected during a pin.
 
 ## Upgrading Prefect
 
@@ -601,7 +602,7 @@ The brain reports each of these problems. None of them fixes anything.
 | `deploy_sync_stale`           | No deploy pass for 35 minutes                      | `systemctl status poindexter-deploy-sync.timer`    |
 | `deploy_sync_failing`         | Three passes in a row failed                       | `--status`, above                                  |
 | `deploy_sync_driver_fallback` | The saved copy of the deploy script ran            | `--report`, above                                  |
-| Branch drift                  | The clone is several commits behind `main`         | `--status`. Usually a deferral behind long renders |
+| Branch drift                  | Several commits have waited hours to deploy        | `--status`. Usually a deferral behind long renders |
 | `scheduled_workflow_stale`    | A scheduled workflow stopped passing, or never has | The workflow's runs on GitHub                      |
 
 Branch drift and the schedule watch read GitHub with the `gh_token` secret. It needs
@@ -622,8 +623,10 @@ poindexter settings get scheduled_workflows
 Each entry is `{"repo": "owner/name", "workflow": "file.yml", "max_age_hours": 30}`.
 Only runs started by the schedule count; a push that passes says nothing about a dead
 schedule. Set the limit to about one and a half times the interval, because GitHub
-often starts scheduled runs late. This installation uses 30 hours for daily
-workflows, 12 for the six-hourly one and 192 for weekly ones.
+often starts scheduled runs late. A cron that runs several times a day needs more
+room: the six-hourly one has gone 28 hours between runs with nothing wrong. This
+installation uses 30 hours for daily workflows and the six-hourly one, and 192 for
+weekly ones.
 
 `poindexter settings set scheduled_workflows '<json>'` replaces the whole list. An
 entry that can't be used is named in an alert; the others are still watched.

@@ -246,6 +246,55 @@ async def test_backlog_at_threshold_alerts():
     assert len(_executes_to(pool, "alert_events")) == 1
 
 
+def _commits(*ages: timedelta) -> list[dict[str, Any]]:
+    """Compare-payload commits that landed on main ``ages`` before now."""
+    return [
+        {"commit": {"committer": {"date": (_FIXED_NOW - age).strftime("%Y-%m-%dT%H:%M:%SZ")}}}
+        for age in ages
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ages", "settings", "alerts"),
+    [
+        # Several PRs merged together, waiting for the next deploy.
+        ((timedelta(minutes=16), timedelta(minutes=7), timedelta(minutes=4)), {}, False),
+        ((timedelta(minutes=239), timedelta(minutes=7), timedelta(minutes=4)), {}, False),
+        # The oldest merge decides, however fresh the rest are.
+        ((timedelta(minutes=240), timedelta(minutes=7), timedelta(minutes=4)), {}, True),
+        ((timedelta(minutes=16),) * 3, {bdp.DEPLOY_GRACE_MINUTES_KEY: "10"}, True),
+        ((timedelta(minutes=1),) * 3, {bdp.DEPLOY_GRACE_MINUTES_KEY: "0"}, True),
+    ],
+)
+async def test_backlog_pages_only_after_the_deploy_grace(ages, settings, alerts):
+    bdp._reset_state()
+    pool = _make_pool(setting_values=settings)
+    routes = {
+        "/commits/main": _FakeResponse(200, {"sha": _MAIN_SHA}),
+        "/compare/": _FakeResponse(
+            200, {"status": "ahead", "ahead_by": len(ages), "commits": _commits(*ages)},
+        ),
+    }
+    summary = await bdp.run_branch_drift_probe(
+        pool,
+        now_fn=_now_fn,
+        notify_fn=MagicMock(),
+        http_client_factory=_client_factory(routes),
+        git_runner=_git_runner_ok(),
+    )
+    assert summary["behind"] == len(ages)
+    assert summary["alert_emitted"] is alerts
+    assert summary["status"] == ("drift_detected" if alerts else "within_deploy_lag")
+    assert len(_executes_to(pool, "alert_events")) == int(alerts)
+
+
+def test_deploy_grace_default_is_seeded():
+    from poindexter.services.settings_defaults import DEFAULTS
+
+    assert DEFAULTS[bdp.DEPLOY_GRACE_MINUTES_KEY] == str(bdp.DEFAULT_DEPLOY_GRACE_MINUTES)
+
+
 @pytest.mark.asyncio
 async def test_min_commits_behind_is_configurable():
     """Operators can raise the threshold; below it stays log-only, no page."""

@@ -88,6 +88,7 @@ REPO_KEY = "branch_drift_repo"
 DEDUP_HOURS_KEY = "branch_drift_dedup_hours"
 GIT_DIR_KEY = "branch_drift_git_dir"
 MIN_COMMITS_BEHIND_KEY = "branch_drift_min_commits_behind"
+DEPLOY_GRACE_MINUTES_KEY = "branch_drift_deploy_grace_minutes"
 FAILURE_REPAGE_HOURS_KEY = "branch_drift_failure_repage_hours"
 TRANSIENT_FAILURE_PAGE_HOURS_KEY = "branch_drift_transient_failure_page_hours"
 
@@ -107,6 +108,13 @@ DEFAULT_DEDUP_HOURS = 6
 # backlog (>= this) signals a stuck / forgotten deploy; a genuinely stuck prod
 # freezes local_head, so its fingerprint IS stable and dedup works as intended.
 DEFAULT_MIN_COMMITS_BEHIND = 3
+# How long the oldest undeployed merge may wait before a backlog pages. The
+# count alone cannot tell "stuck" from "several PRs merged together": 12 pages
+# in the 7 days to 2026-12-30 were all the second kind and cleared at the next
+# deploy. deploy-sync runs every 10 minutes but waits for renders and builds;
+# over 393 deploys the wait passed 4 hours three times (a long render hold,
+# an overnight sleep, and an outage). 0 = page on the count alone.
+DEFAULT_DEPLOY_GRACE_MINUTES = 240
 DEFAULT_GIT_DIR = "/host-git"
 # Hours between reminders while the canary keeps failing (0 = never remind).
 DEFAULT_FAILURE_REPAGE_HOURS = 24
@@ -193,6 +201,11 @@ async def _read_config(pool: Any) -> dict[str, Any]:
         await _read_setting(pool, MIN_COMMITS_BEHIND_KEY, DEFAULT_MIN_COMMITS_BEHIND),
         DEFAULT_MIN_COMMITS_BEHIND,
     )
+    # 0 is meaningful: no grace, page on the commit count alone.
+    deploy_grace_minutes = max(0, _coerce_int(
+        await _read_setting(pool, DEPLOY_GRACE_MINUTES_KEY, DEFAULT_DEPLOY_GRACE_MINUTES),
+        DEFAULT_DEPLOY_GRACE_MINUTES,
+    ))
     repo = str(await _read_setting(pool, REPO_KEY, DEFAULT_REPO)).strip() or DEFAULT_REPO
     git_dir = str(await _read_setting(pool, GIT_DIR_KEY, DEFAULT_GIT_DIR)).strip() or DEFAULT_GIT_DIR
     # 0 is meaningful for both: never remind / never page a transient failure.
@@ -211,6 +224,7 @@ async def _read_config(pool: Any) -> dict[str, Any]:
         "poll_interval_minutes": poll_interval_minutes,
         "dedup_hours": dedup_hours,
         "min_commits_behind": max(1, min_commits_behind),
+        "deploy_grace_minutes": deploy_grace_minutes,
         "repo": repo,
         "git_dir": git_dir,
         "failure_repage_hours": failure_repage_hours,
@@ -311,12 +325,31 @@ async def _compare_commits(client: Any, repo: str, base: str, head: str) -> dict
     return data if isinstance(data, dict) else None
 
 
+def _oldest_undeployed_at(compare: dict[str, Any]) -> datetime | None:
+    """When the longest-waiting undeployed commit landed on main.
+
+    The compare payload lists the commits main has and the checkout lacks. The
+    committer date is the merge time under squash merges. None when no commit
+    carries a readable date, so the caller can page rather than stay quiet.
+    """
+    dates: list[datetime] = []
+    for entry in compare.get("commits") or []:
+        try:
+            when = datetime.fromisoformat(entry["commit"]["committer"]["date"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        dates.append(when if when.tzinfo else when.replace(tzinfo=UTC))
+    return min(dates, default=None)
+
+
 def _classify_drift(
     local_head: str,
     main_sha: str,
     compare: dict[str, Any] | None,
     *,
     min_behind: int = 1,
+    grace: timedelta = timedelta(0),
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Decide whether prod is behind origin/main.
 
@@ -329,6 +362,10 @@ def _classify_drift(
     computable backlog that counts as drift. A smaller lag is reported as
     ``branch_status="within_deploy_lag"`` (``drifted=False``) so the probe logs
     it but never pages — see DEFAULT_MIN_COMMITS_BEHIND / #2295.
+
+    ``grace`` holds a big enough backlog to the same status while its oldest
+    commit is younger than that: merges waiting their turn, not a stuck deploy.
+    A backlog whose age cannot be read counts as drift.
     """
     if local_head == main_sha:
         return {"drifted": False, "behind": 0, "branch_status": "on_main"}
@@ -337,6 +374,9 @@ def _classify_drift(
     behind = compare.get("ahead_by")
     behind = int(behind) if isinstance(behind, int) else 0
     if behind >= max(1, min_behind):
+        oldest = _oldest_undeployed_at(compare)
+        if oldest is not None and now_utc is not None and now_utc - oldest < grace:
+            return {"drifted": False, "behind": behind, "branch_status": "within_deploy_lag"}
         return {"drifted": True, "behind": behind, "branch_status": compare.get("status", "diverged")}
     if behind > 0:
         # A small lag: prod is catching up (auto-deploy trails merges). Log, don't page.
@@ -827,18 +867,20 @@ async def run_branch_drift_probe(
     await _close_failure_episode(pool, repo=repo, config=config, notify_fn=notify_fn)
 
     verdict = _classify_drift(
-        local_head, main_sha, compare, min_behind=config["min_commits_behind"]
+        local_head, main_sha, compare, min_behind=config["min_commits_behind"],
+        grace=timedelta(minutes=config["deploy_grace_minutes"]), now_utc=now_utc,
     )
     if not verdict["drifted"]:
         if verdict["branch_status"] == "within_deploy_lag":
-            # Below the paging threshold — a transient deploy lag, not drift.
+            # Below the paging threshold, by count or by age — a transient deploy lag, not drift.
             # Log it (so the lag is visible in audit_log / dashboards) but never
             # page and never write an alert_events row (#2295).
             await _emit_audit_event(
                 pool, "probe.branch_drift_ok",
                 f"within deploy lag: HEAD {local_head[:9]} is {verdict['behind']} "
                 f"behind origin/main {main_sha[:9]} "
-                f"(< {config['min_commits_behind']} min_commits_behind — not paging)",
+                f"(pages at {config['min_commits_behind']}+ commits once the oldest "
+                f"has waited {config['deploy_grace_minutes']} min — not paging)",
             )
             return {"ok": True, "status": "within_deploy_lag", "behind": verdict["behind"],
                     "alert_emitted": False, "branch": branch, "local_head": local_head,

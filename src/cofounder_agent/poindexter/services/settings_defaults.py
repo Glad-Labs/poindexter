@@ -386,6 +386,12 @@ DEFAULTS: dict[str, str] = {
     # branch_drift_* keys seed via baseline.seeds.sql; this go-forward key seeds
     # here (the code default in poindexter/brain/branch_drift_probe.py is the backstop).
     'branch_drift_min_commits_behind': '3',
+    # ...and how long (minutes) the oldest undeployed merge must have waited
+    # before that backlog pages. Several PRs merged together pass the count at
+    # once and deploy minutes later: all 12 pages in the 7 days to 2026-12-30
+    # were that. deploy-sync waits for renders and builds, and that wait passed
+    # 4 hours only 3 times in 393 deploys. 0 = page on the count alone.
+    'branch_drift_deploy_grace_minutes': '240',
     # The canary compares this install's bind-mounted checkout with
     # branch_drift_repo's main through the GitHub API, using gh_token. That is
     # the operator's deploy model; a fresh install has neither a token nor a
@@ -8053,6 +8059,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'brain_anomaly_baseline_window_days': {'owner': 'detect_anomalies', 'value_type': 'integer'},
     'brain_anomaly_current_window_hours': {'owner': 'detect_anomalies', 'value_type': 'integer'},
     'brain_digest_window_hours': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'branch_drift_deploy_grace_minutes': {'owner': 'branch_drift_probe', 'value_type': 'integer'},
     'branch_drift_min_commits_behind': {'owner': 'branch_drift_probe', 'value_type': 'integer'},
     'branch_drift_failure_repage_hours': {'owner': 'branch_drift_probe', 'value_type': 'integer'},
     'branch_drift_transient_failure_page_hours': {'owner': 'branch_drift_probe', 'value_type': 'integer'},

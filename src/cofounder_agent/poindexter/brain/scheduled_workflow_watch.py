@@ -38,7 +38,9 @@ Config is ``app_settings.scheduled_workflows``:
 
 ``max_age_hours`` should be roughly 1.5x the cron period: GitHub's scheduler
 is best-effort and routinely runs late under load, so a window equal to the
-period produces false alarms. Left out, it is 30.
+period produces false alarms. A cron that runs several times a day slips by
+more than that: the 6-hourly ``runner-healthcheck.yml`` went 28 hours between
+scheduled runs in December 2026 with nothing wrong. Left out, it is 30.
 
 A workflow with no scheduled runs at all is not assessed and raises nothing.
 Mirrors ``data_freshness_probe``'s zero-rows rule: an operator who never
