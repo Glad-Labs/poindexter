@@ -167,7 +167,7 @@ not a fault.
 
 ## The public mirror
 
-`Glad-Labs/poindexter` is rebuilt from the private repository on every push to
+`Glad-Labs/poindexter` is updated from the private repository on every push to
 `main`, in about 30 seconds, by
 `.github/workflows/sync-to-public-poindexter.yml`. The filter is
 `scripts/sync-to-github.sh`. It removes private folders, rewrites a few operator
@@ -176,9 +176,13 @@ names and addresses, and stops if its leak check finds anything left.
 - **To keep one commit private for now**, put `[skip-public-sync]` in its message.
   The next push without it publishes the whole filtered tree, so this delays a
   change and does not hide it.
-- **The mirror is force-pushed on purpose.** Don't turn on force-push protection
-  there, and don't remove the `glad-labs-mirror-sync` app from the ruleset's bypass
-  list. Either one stops the sync.
+- **Each sync adds one snapshot commit** on top of the mirror's own history. No
+  commit from the private repository is pushed, so commit messages and links to
+  single commits don't appear there. The changelog and the releases say what
+  changed.
+- **The sync stops if the two histories share a commit.** Don't work around that.
+- **Keep the `glad-labs-mirror-sync` app in the ruleset's bypass list.** Without it
+  the required checks block every sync.
 - **Never edit the mirror directly.** The next sync overwrites it.
 
 ### When the sync fails
