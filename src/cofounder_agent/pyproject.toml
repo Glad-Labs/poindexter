@@ -201,6 +201,9 @@ psycopg = { version = ">=3.3.6,<4.0", extras = ["binary", "pool"] }
 # datasets >=2.16 handles the new pyarrow API; 3.x is the current
 # stable line. Closes Glad-Labs/poindexter#308.
 datasets = { version = ">=5.0.0,<6", optional = true }
+# Only datasets needs pyarrow; the floor is CVE-2026-111497 (Brotli decoder,
+# "Node2Shell"), which pyarrow bundles and fixed in 26.0.1.
+pyarrow = { version = ">=26.0.1,<28", optional = true }
 # LiteLLM — backs services/cost_lookup.py (model_cost table — #199),
 # the LiteLLMProvider plugin (services/llm_providers/litellm_provider.py
 # — #372 cutover), and the Langfuse callback wiring used at lifespan
@@ -338,7 +341,7 @@ youtube = ["google-auth", "google-auth-oauthlib", "google-api-python-client", "p
 # one of these without its extra fails loudly with ModuleNotFoundError (the
 # plugin registry skips an unimportable provider and says so) -- never silently.
 pipeline = ["prefect", "playwright", "litellm"]
-qa = ["deepeval", "ragas", "datasets"]
+qa = ["deepeval", "ragas", "datasets", "pyarrow"]
 rag = ["llama-index-core", "llama-index-embeddings-ollama", "langchain-ollama"]
 
 [tool.poetry.group.dev.dependencies]
