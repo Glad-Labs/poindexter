@@ -13,7 +13,7 @@ Order inside the pass (order is load-bearing):
 2. `_normalize_dashes` — give every dash its spoken meaning (below)
 3. `tts_pronunciations` replacements
 4. `_normalize_for_script` — the structural pass (URLs, filenames, versions,
-   parentheticals, emoji, em/en dash → comma, whitespace)
+   parentheticals, emoji, em/en dash → comma, or a hyphen between two digits, whitespace)
 5. `tts_acronym_replacements`
 6. `_space_compound_hyphens` — word-word hyphen → space
 

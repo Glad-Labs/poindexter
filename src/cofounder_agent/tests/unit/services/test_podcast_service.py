@@ -112,6 +112,16 @@ class TestStripMarkdown:
         text = "Just a normal sentence with no markdown."
         assert _strip_markdown(text) == text
 
+    @pytest.mark.parametrize("text,expected", [
+        # Reached the script model as "q4KM" and "Q80" (2026-12-29).
+        ("Pull `Q4_K_M` first, or Q8_0 with room.", "Pull Q4_K_M first, or Q8_0 with room."),
+        ("num_ctx resets\nwhen keep_alive ends", "num_ctx resets\nwhen keep_alive ends"),
+        ("an _italic_ word, a __bold__ one", "an italic word, a bold one"),
+        ("(_aside_), then _two words_.", "(aside), then two words."),
+    ])
+    def test_underscores_inside_names_survive(self, text, expected):
+        assert _strip_markdown(text) == expected
+
 
 class TestBuildScript:
     """Test podcast script assembly."""
@@ -1519,6 +1529,15 @@ class TestNormalizerSplit:
         for ch in "🕒💻🚀📈":
             assert ch not in out
         assert "Meet the problem" in out
+
+    @pytest.mark.parametrize("dash", ["\u2013", "\u2014"])
+    def test_a_dash_between_digits_stays_a_range(self, dash):
+        """Stored, then spoken: "4, 6 GB" was voiced and captioned (2026-12-29)."""
+        stored = _normalize_for_script(
+            f"7B models need 4{dash}6 GB {dash} at 4 bits", site_config=_pron_sc(),
+        )
+        assert stored == "7B models need 4-6 GB, at 4 bits"
+        assert "four to six" in _normalize_for_speech(stored, site_config=_pron_sc())
 
     def test_script_normalizer_dashes_and_semicolons_to_commas(self):
         text = "five tech giants; Alphabet, Microsoft — the architects; of AI"

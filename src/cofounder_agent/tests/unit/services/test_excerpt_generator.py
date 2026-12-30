@@ -188,3 +188,14 @@ class TestExcerptRealPostExamples:
         assert "How Deezer is deploying" not in excerpt
         assert "What changes" not in excerpt
         assert "Deezer announced" in excerpt or "disclosure" in excerpt
+
+
+def test_identifier_underscores_survive_in_an_excerpt():
+    """They were read as emphasis, so "Q4_K_M" came out as "Q4KM"."""
+    out = generate_excerpt(
+        "Local models",
+        "Pull Q4_K_M first and set num_ctx yourself, because the _default_ window "
+        "is small and a long prompt will not fit in it.",
+    )
+    assert "Q4_K_M" in out and "num_ctx" in out
+    assert "the default window" in out

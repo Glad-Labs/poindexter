@@ -1060,6 +1060,10 @@ def _normalize_for_script(text: str, *, site_config: "SiteConfig | None" = None)
     text = text.replace("\u2018", "'").replace("\u2019", "'")
     # Ellipsis → pause
     text = text.replace("\u2026", "...")
+    # A dash between two digits is a range: "4–6 GB" stays a range ("4-6 GB",
+    # which the speech pass reads as "4 to 6"), not the comma pause below. As a
+    # comma it said, and captioned, "7B models need 4, 6 GB" (2026-12-29).
+    text = _RANGE_TYPOGRAPHIC_DASH_RE.sub("-", text)
     # Dashes and semicolons → comma pauses. Models lean hard on em-dashes and
     # semicolons; TTS treats them all as roughly the same pause, and in the
     # stored script a comma reads naturally where "giants; Alphabet,
@@ -1165,7 +1169,10 @@ def _strip_markdown(text: str) -> str:
 
     # Remove bold/italic markers
     text = re.sub(r"\*{1,3}([^*]+)\*{1,3}", r"\1", text)
-    text = re.sub(r"_{1,3}([^_]+)_{1,3}", r"\1", text)
+    # Underscores inside a word are part of a name, not emphasis (CommonMark's
+    # rule). Without the word-boundary checks "q4_K_M" reached the script model
+    # as "q4KM" and a "Q8_0 ... Q4_K_M" sentence as "Q80".
+    text = re.sub(r"(?<!\w)_{1,3}([^_]+)_{1,3}(?!\w)", r"\1", text)
     # Remove code blocks — summarize instead of reading code
     text = re.sub(r"```[\s\S]*?```", "", text)
     # Remove inline code backticks (keep the term)

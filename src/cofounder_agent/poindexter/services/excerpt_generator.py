@@ -61,9 +61,10 @@ def _strip_markdown(text: str) -> str:
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     # Remove bold/italic markers
     text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
-    text = re.sub(r"__([^_]+)__", r"\1", text)
+    # Underscores inside a word belong to a name ("q4_K_M"), not to emphasis.
+    text = re.sub(r"(?<!\w)__([^_]+)__(?!\w)", r"\1", text)
     text = re.sub(r"\*([^*]+)\*", r"\1", text)
-    text = re.sub(r"_([^_]+)_", r"\1", text)
+    text = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", text)
     # Remove blockquote markers
     text = re.sub(r"^\s*>\s?", "", text, flags=re.MULTILINE)
     # Remove HTML tags (alt text etc.)
