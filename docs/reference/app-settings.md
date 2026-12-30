@@ -1,8 +1,8 @@
 # App settings reference
 
-> **Auto-generated from live `app_settings` table on 2026-12-27.**  
+> **Auto-generated from live `app_settings` table on 2026-12-30.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
-> 659 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
+> 657 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
 > Generated values are example/per-operator. Set yours via `poindexter settings set <key> <value>` (add `--secret` to store the value encrypted with `is_secret=true`).
 
@@ -41,7 +41,7 @@ The worker re-reads on every poll; no restart needed.
 - [experiments](#experiments) (3 keys)
 - [features](#features) (3 keys)
 - [firefighter](#firefighter) (7 keys)
-- [general](#general) (293 keys)
+- [general](#general) (291 keys)
 - [gpu](#gpu) (1 key)
 - [identity](#identity) (16 keys)
 - [image](#image) (2 keys)
@@ -351,8 +351,6 @@ The worker re-reads on every poll; no restart needed.
 | `gpu_gaming_clear_checks` | `3` |  | Consecutive low-util checks to resume pipeline |
 | `gpu_gaming_confirm_checks` | `2` |  | Consecutive high-util checks to confirm gaming |
 | `gpu_metrics_staleness_threshold_minutes` | `15` |  |  |
-| `gpu_name` | `` |  | GPU model name (auto-detected by detect-hardware.py) |
-| `gpu_vram_gb` | `0` |  | GPU VRAM in GB (auto-detected by detect-hardware.py) |
 | `grafana_alert_sync_interval_cycles` | `3` |  |  |
 | `grafana_user` | `admin` |  | Grafana admin username |
 | `guardrails_enabled` | `false` |  |  |
