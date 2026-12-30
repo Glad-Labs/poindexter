@@ -272,7 +272,7 @@ supports most providers and any OpenAI-compatible server. Name the model with it
 prefix and store the key:
 
 ```bash
-poindexter settings set pipeline_writer_model "anthropic/claude-sonnet-5"
+poindexter settings set pipeline_writer_model "anthropic/claude-sonnet-5-6"
 ```
 
 [litellm_provider.md](../architecture/services/litellm_provider.md) covers keys,

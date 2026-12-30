@@ -98,20 +98,20 @@ poindexter settings set <key> <value>
 
 Container picks up changes on next restart.
 
-| Key                           | Default                     | Purpose                                      |
-| ----------------------------- | --------------------------- | -------------------------------------------- |
-| `voice_agent_livekit_enabled` | `true`                      | Toggle the LiveKit container                 |
-| `voice_agent_room_name`       | `poindexter`                | Room the bot joins on boot                   |
-| `voice_agent_identity`        | `poindexter-bot`            | Bot's identity in the room                   |
-| `voice_agent_brain_mode`      | `ollama`                    | LLM stage — `ollama` or `claude-code`        |
-| `voice_agent_livekit_url`     | `ws://livekit:7880`         | In-network LiveKit URL the bot uses          |
-| `voice_agent_llm_model`       | `qwen2.5:7b`                | Ollama model, bare tag (when brain = ollama) |
-| `voice_agent_ollama_url`      | `http://localhost:11434/v1` | Ollama base URL                              |
-| `voice_agent_tts_voice`       | `bf_emma`                   | Kokoro voice id                              |
-| `voice_agent_tts_speed`       | `1.0`                       | Kokoro playback speed                        |
-| `voice_agent_whisper_model`   | `base`                      | faster-whisper model size                    |
-| `voice_agent_vad_stop_secs`   | `0.2`                       | End-of-speech silence window                 |
-| `voice_agent_system_prompt`   | (Emma persona)              | Agent personality                            |
+| Key                           | Default                                | Purpose                                      |
+| ----------------------------- | -------------------------------------- | -------------------------------------------- |
+| `voice_agent_livekit_enabled` | `true`                                 | Toggle the LiveKit container                 |
+| `voice_agent_room_name`       | `poindexter`                           | Room the bot joins on boot                   |
+| `voice_agent_identity`        | `poindexter-bot`                       | Bot's identity in the room                   |
+| `voice_agent_brain_mode`      | `ollama`                               | LLM stage — `ollama` or `claude-code`        |
+| `voice_agent_livekit_url`     | `ws://livekit:7880`                    | In-network LiveKit URL the bot uses          |
+| `voice_agent_llm_model`       | `qwen2.5:7b`                           | Ollama model, bare tag (when brain = ollama) |
+| `voice_agent_ollama_url`      | `http://host.docker.internal:11434/v1` | Ollama base URL                              |
+| `voice_agent_tts_voice`       | `bf_emma`                              | Kokoro voice id                              |
+| `voice_agent_tts_speed`       | `1.0`                                  | Kokoro playback speed                        |
+| `voice_agent_whisper_model`   | `base`                                 | faster-whisper model size                    |
+| `voice_agent_vad_stop_secs`   | `0.4`                                  | End-of-speech silence window                 |
+| `voice_agent_system_prompt`   | (Emma persona)                         | Agent personality                            |
 
 ## Swap providers
 
@@ -226,10 +226,10 @@ seams in `services/voice_agent.py`:
 
 | Key                        | Default                            | Notes                                                                                   |
 | -------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------- |
-| `voice_agent_stt_mode`     | `inprocess`                        | `sidecar` → Pipecat `OpenAISTTService` at the base url; else in-process Whisper         |
+| `voice_agent_stt_mode`     | `sidecar`                          | `sidecar` → Pipecat `OpenAISTTService` at the base url; else in-process Whisper         |
 | `voice_agent_stt_base_url` | `http://speaches:8000/v1`          |                                                                                         |
 | `voice_agent_stt_model`    | `Systran/faster-whisper-medium`    | HF id — **not** the in-process Pipecat enum (`voice_agent_whisper_model`)               |
-| `voice_agent_tts_mode`     | `inprocess`                        | `sidecar` → `OpenAITTSService` (honors `voice_agent_tts_speed`); else in-process Kokoro |
+| `voice_agent_tts_mode`     | `sidecar`                          | `sidecar` → `OpenAITTSService` (honors `voice_agent_tts_speed`); else in-process Kokoro |
 | `voice_agent_tts_base_url` | `http://speaches:8000/v1`          | same Speaches service by default; separate key so STT/TTS can split later               |
 | `voice_agent_tts_model`    | `speaches-ai/Kokoro-82M-v1.0-ONNX` | voice id still comes from `voice_agent_tts_voice` / `voice_agent_claude_code_tts_voice` |
 

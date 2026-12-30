@@ -59,11 +59,11 @@ Defaults are seeded by migrations 0104 + 0107 + 0108.
 | Key                              | Default                              | Purpose                              |
 | -------------------------------- | ------------------------------------ | ------------------------------------ |
 | voice_agent_llm_model            | qwen2.5:7b                           | Ollama model tag (NO ollama/ prefix) |
-| voice_agent_ollama_url           | http://localhost:11434/v1            | Ollama OpenAI-compat base URL        |
+| voice_agent_ollama_url           | http://host.docker.internal:11434/v1 | Ollama OpenAI-compat base URL        |
 | voice_agent_tts_voice            | bf_emma                              | Kokoro voice id (top-graded UK fem)  |
 | voice_agent_tts_speed            | 1.0                                  | Kokoro playback speed                |
 | voice_agent_whisper_model        | base                                 | faster-whisper model size            |
-| voice_agent_vad_stop_secs        | 0.2                                  | End-of-speech silence window         |
+| voice_agent_vad_stop_secs        | 0.4                                  | End-of-speech silence window         |
 | voice_agent_system_prompt        | (Emma, terse Glad Labs assistant)    | Agent personality                    |
 
 Edit any setting via the CLI:

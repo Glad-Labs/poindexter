@@ -63,14 +63,14 @@ for the full protocol.
 
 All three pull defaults from `app_settings` (per `feedback_db_first_config`):
 
-| Key                                | Default         | Purpose                                              |
-| ---------------------------------- | --------------- | ---------------------------------------------------- |
-| `voice_bridge_enabled`             | `true`          | Master switch — when false, `voice_join_room` errors |
-| `voice_default_room`               | `claude-bridge` | LiveKit room when `channel_id` omitted               |
-| `voice_bridge_stt_model`           | `base.en`       | faster-whisper model id                              |
-| `voice_bridge_tts_voice`           | `af_bella`      | Kokoro voice id                                      |
-| `voice_bridge_max_session_seconds` | `1800`          | Hard timeout — auto-leave                            |
-| `voice_bridge_chunk_max_chars`     | `500`           | TTS chunk size for interruptibility                  |
+| Key                                | Default       | Purpose                                              |
+| ---------------------------------- | ------------- | ---------------------------------------------------- |
+| `voice_bridge_enabled`             | `true`        | Master switch — when false, `voice_join_room` errors |
+| `voice_default_room`               | `poindexter`  | LiveKit room when `channel_id` omitted               |
+| `voice_bridge_stt_model`           | `base.en`     | faster-whisper model id                              |
+| `voice_bridge_tts_voice`           | `bf_isabella` | Kokoro voice id                                      |
+| `voice_bridge_max_session_seconds` | `1800`        | Hard timeout — auto-leave                            |
+| `voice_bridge_chunk_max_chars`     | `500`         | TTS chunk size for interruptibility                  |
 
 LiveKit creds (`LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`) are reused from
 the existing voice-agent compose env — no new secrets.

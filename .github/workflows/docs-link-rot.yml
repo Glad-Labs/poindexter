@@ -59,3 +59,6 @@ jobs:
       # about a second, and it reports on every PR.
       - name: Check every published page parses on the docs site
         run: python scripts/ci/docs_mdx_safety_lint.py
+
+      - name: Check documented setting defaults match the seeds
+        run: python scripts/ci/docs_setting_defaults_lint.py

@@ -80,7 +80,7 @@ as `resume_grace` (no restart, no page) for `host_sleep_resume_grace_minutes`
 | `host_sleep_wake`                      | `08:00`              | RTC wake time. At or before the start = crosses midnight.       |
 | `host_sleep_defer_limit_minutes`       | `120`                | How long past the start a busy box may defer before staying up. |
 | `host_sleep_resume_grace_minutes`      | `30`                 | Backup-watcher grace after a wake.                              |
-| `host_sleep_resume_restart_containers` | the four backup jobs | Restarted on every wake.                                        |
+| `host_sleep_resume_restart_containers` | the five backup jobs | Restarted on every wake.                                        |
 | `host_sleep_resume_vt_cycle`           | `true`               | Switch the desktop's console away and back after a wake.        |
 | `host_sleep_settle_tolerance_mib`      | `64`                 | How far each GPU's memory may move between "settled" readings.  |
 

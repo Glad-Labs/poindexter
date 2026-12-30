@@ -152,7 +152,7 @@ Every recycle emits a `comfyui_ram_recycled` finding (`info` — Findings-board 
 | Key                                    | Default | Meaning                                                                                                                    |
 | -------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `comfyui_ram_recycle_enabled`          | `true`  | Master switch for the brain-side recycle probe.                                                                            |
-| `comfyui_ram_recycle_watermark_gb`     | `20`    | PID-1 RSS+swap (GB) above which a verified-idle sidecar is restarted. Generous: only cross-render accumulation crosses it. |
+| `comfyui_ram_recycle_watermark_gb`     | `16`    | PID-1 RSS+swap (GB) above which a verified-idle sidecar is restarted. Generous: only cross-render accumulation crosses it. |
 | `comfyui_ram_recycle_cooldown_minutes` | `60`    | Minimum gap between recycles (restart-loop protection). `0` disables the cooldown.                                         |
 
 ### Two-phase render order (poindexter#966, 2026-08-01)
