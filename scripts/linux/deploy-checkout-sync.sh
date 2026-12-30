@@ -188,6 +188,8 @@
 #      account cannot hold provisioning:reload on OSS). Fail-soft.
 #   7c. Prometheus reload: the same for a file under infrastructure/prometheus
 #      (scrape config and the static alert rules). Fail-soft.
+#   7d. mounted-file restart: a container that mounts one file of this clone
+#      (FILE_MOUNT_MAP) is restarted when that file changed. Fail-soft.
 #   8. claude.ai-connector sync: poindexter-mcp-http.service is host systemd,
 #      not compose — it runs mcp-server/http_server.py out of THIS clone
 #      (unit template: infrastructure/systemd/poindexter-mcp-http.service).
@@ -278,6 +280,17 @@ GRAFANA_CONTAINER="${SYNC_GRAFANA_CONTAINER:-poindexter-grafana}"
 # Step 7c: the same pair for Prometheus.
 PROMETHEUS_DIR="infrastructure/prometheus"
 PROMETHEUS_CONTAINER="${SYNC_PROMETHEUS_CONTAINER:-poindexter-prometheus}"
+# Step 7d: "<container>=<file it mounts>". Held to docker-compose.local.yml by
+# test_deploy_checkout_sync_file_mounts.py.
+FILE_MOUNT_MAP=(
+  "poindexter-auto-embed=scripts/auto-embed.py"
+  "poindexter-gpu-exporter=scripts/nvidia-smi-exporter.py"
+  "poindexter-loki=infrastructure/loki/loki-config.yml"
+  "poindexter-pgadmin=infrastructure/pgadmin/servers.json"
+  "poindexter-pgadmin=infrastructure/pgadmin/pgpass"
+  "poindexter-promtail=infrastructure/promtail/promtail-config.yml"
+  "poindexter-tempo=infrastructure/tempo/tempo-config.yml"
+)
 SKEW_MARGIN_SEC=5
 # Pause between the two compose-apply attempts (step 6). Long enough for a
 # just-recreated dependency to pass its healthcheck — the shortest interval in
@@ -1475,6 +1488,33 @@ if ! git -C "$DEPLOY_DIR" diff --quiet "$last_deployed" "$head_sha" -- "$PROMETH
   fi
 fi
 
+# ---- mounted-file restart (step 7d) -----------------------------------------
+# A container that mounts one FILE keeps the file it started with: git writes a
+# changed file as a new one, and the mount still holds the old. Compose sees the
+# same path and recreates nothing. `docker restart` looks the path up again.
+# Same fail-soft contract as 7b. A stopped container is left stopped, and one
+# that started after the clone reached this tree already has the new file.
+mount_restart_note=""; mount_seen=" "
+for entry in "${FILE_MOUNT_MAP[@]}"; do
+  c="${entry%%=*}"
+  [[ "$mount_seen" == *" $c "* ]] && continue
+  git -C "$DEPLOY_DIR" diff --quiet "$last_deployed" "$head_sha" -- "${entry#*=}" 2>/dev/null && continue
+  mount_seen="$mount_seen$c "
+  if [ "$(docker container inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" != "true" ]; then
+    log "'${entry#*=}' changed; '$c' is not running, nothing to restart."; continue
+  fi
+  if [ -n "$tree_since_epoch" ]; then
+    started_epoch="$(date -u -d "$(docker container inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)" +%s 2>/dev/null || echo "")"
+    [ -n "$started_epoch" ] && [ "$started_epoch" -gt $((tree_since_epoch + SKEW_MARGIN_SEC)) ] && continue
+  fi
+  if docker restart "$c" >>"$LOG_FILE" 2>&1; then
+    log "'${entry#*=}' changed; restarted '$c'."
+  else
+    mount_restart_note="${mount_restart_note:+$mount_restart_note; }restart of $c failed"
+    log "'${entry#*=}' changed but '$c' did not restart; it keeps the old file until it does." WARN
+  fi
+done
+
 # ---- stranded-container sweep (safety net) --------------------------------
 # A container in `created` state has NEVER been started — that state is only
 # ever an interrupted recreate, never an operator's intent. A deliberately
@@ -1683,6 +1723,7 @@ if [ "$build_failed" = "0" ] && [ "$apply_failed" = "0" ] && [ "$held_failed" = 
   [ -n "$stranded_started" ] && detail="${detail:+$detail; }recovered stranded: $stranded_started"
   [ -n "$grafana_reload_note" ] && detail="${detail:+$detail; }$grafana_reload_note"
   [ -n "$prometheus_reload_note" ] && detail="${detail:+$detail; }$prometheus_reload_note"
+  [ -n "$mount_restart_note" ] && detail="${detail:+$detail; }$mount_restart_note"
     [ -n "$gate_result" ] && detail="${detail:+$detail; }health gate: $gate_result"
     [ -n "$gate_skipped" ] && detail="${detail:+$detail; }not rebuilt (rolled back at this sha): $gate_skipped"
   log "Pipeline now running $short_head. ${detail}"

@@ -248,23 +248,24 @@ The containers do not run your working checkout. They run the **deploy clone**,
 `poindexter-deploy-sync.timer` updates it to `origin/main` every 10 minutes and
 then restarts or rebuilds what changed. A normal merge needs nothing from you.
 
-| What                                                | How a merge reaches it                                                               |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Worker, pipeline bot                                | Restarted. They read the clone's code                                                |
-| Pipeline runs (`prefect-worker`)                    | Nothing to do. Each run starts fresh from the clone                                  |
-| Brain, auto-embed, GPU sidecars, exporters, backups | Image rebuilt when its files change, then recreated                                  |
-| Python dependencies                                 | Worker images rebuilt before the clone moves                                         |
-| Compose settings                                    | Changed services recreated                                                           |
-| Grafana dashboards                                  | Picked up by Grafana                                                                 |
-| Grafana alert rules                                 | Grafana told to reload them                                                          |
-| Prometheus config or static alert rules             | Prometheus told to reload them                                                       |
-| Phone connector (`poindexter-mcp-http`)             | Unit restarted when `mcp-server/` changes                                            |
-| GPU scraper, recovery agent                         | Unit restarted when one of its files changes                                         |
-| Host `poindexter` command                           | Runs the clone's code on every call. Dependencies follow the lockfile                |
-| The deploy script itself                            | The next pass runs the merged copy                                                   |
-| Scheduled ops sessions                              | `run-session.sh` fast-forwards the **working checkout** first, if it is clean        |
-| `ollama-primary`, `ollama-vision`                   | **By hand.** They run the working checkout and a restart unloads the models          |
-| systemd unit files                                  | **By hand.** See [Installing and refreshing units](#installing-and-refreshing-units) |
+| What                                                                                        | How a merge reaches it                                                               |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Worker, pipeline bot                                                                        | Restarted. They read the clone's code                                                |
+| Pipeline runs (`prefect-worker`)                                                            | Nothing to do. Each run starts fresh from the clone                                  |
+| Brain, auto-embed, GPU sidecars, exporters, backups                                         | Image rebuilt when its files change, then recreated                                  |
+| Python dependencies                                                                         | Worker images rebuilt before the clone moves                                         |
+| Compose settings                                                                            | Changed services recreated                                                           |
+| Grafana dashboards                                                                          | Picked up by Grafana                                                                 |
+| Grafana alert rules                                                                         | Grafana told to reload them                                                          |
+| Prometheus config or static alert rules                                                     | Prometheus told to reload them                                                       |
+| A single file a container mounts (Tempo, Loki, Promtail, pgAdmin, auto-embed, GPU exporter) | That container restarted                                                             |
+| Phone connector (`poindexter-mcp-http`)                                                     | Unit restarted when `mcp-server/` changes                                            |
+| GPU scraper, recovery agent                                                                 | Unit restarted when one of its files changes                                         |
+| Host `poindexter` command                                                                   | Runs the clone's code on every call. Dependencies follow the lockfile                |
+| The deploy script itself                                                                    | The next pass runs the merged copy                                                   |
+| Scheduled ops sessions                                                                      | `run-session.sh` fast-forwards the **working checkout** first, if it is clean        |
+| `ollama-primary`, `ollama-vision`                                                           | **By hand.** They run the working checkout and a restart unloads the models          |
+| systemd unit files                                                                          | **By hand.** See [Installing and refreshing units](#installing-and-refreshing-units) |
 
 A threshold changed in the database (`grafana.threshold.*`) is different: it waits
 for the next Grafana restart.

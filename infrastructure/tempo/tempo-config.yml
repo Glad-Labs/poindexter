@@ -2,8 +2,8 @@
 ##
 ## Worker exports spans here via services/telemetry.py (OTLP/HTTP to
 ## tempo:4318 or OTLP/gRPC to tempo:4317). Grafana reads from tempo:3200
-## as a datasource. 24h retention keeps disk usage bounded on a single-
-## host deploy; operators running a cluster can point compactor at S3.
+## as a datasource. Traces are kept 30 days: about 0.1 GB a day on the
+## operator's own stack. A cluster can point the compactor at S3.
 
 server:
   http_listen_port: 3200
@@ -17,13 +17,18 @@ distributor:
         http:
           endpoint: 0.0.0.0:4318
 
+# One search may cover everything kept. Tempo's default stops at 7 days.
+query_frontend:
+  search:
+    max_duration: 720h
+
 ingester:
   trace_idle_period: 10s
   max_block_duration: 5m
 
 compactor:
   compaction:
-    block_retention: 24h      # 1 day retention — bump for long-lived debug
+    block_retention: 720h # 30 days
     compacted_block_retention: 10m
 
 metrics_generator:

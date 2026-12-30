@@ -636,7 +636,7 @@ It covers NVMe drives. What each alert means: [incident-response.md](./incident-
 
 **Symptom.** The `TempoBlocksUnreadable` alert fires, or trace search in Grafana comes back empty for anything older than a few minutes. Tempo's log repeats `failed to poll tenant blocks: ... unexpected end of JSON input`, and its volume keeps growing.
 
-**Root cause.** A crash or power cut left a trace block with empty files. Tempo reads every block's `meta.json` to build its list, and gives up on the whole list at the first one it can't read. Search and the 24-hour cleanup both need that list.
+**Root cause.** A crash or power cut left a trace block with empty files. Tempo reads every block's `meta.json` to build its list, and gives up on the whole list at the first one it can't read. Search and the 30-day cleanup both need that list.
 
 **Fix.** Move the empty blocks out of the way. They hold no traces:
 
