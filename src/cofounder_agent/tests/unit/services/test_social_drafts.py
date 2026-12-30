@@ -889,7 +889,7 @@ async def test_edit_draft_with_platform_config():
 
 # (text, Bluesky count, X count), each count measured by running Postiz's own
 # stripHtmlValidation('normal', text, true) + countLength() under node in the
-# pinned postiz-app:v2.24.0 container. Re-measure on an image bump.
+# pinned postiz-app:v2.31.0 container. Re-measure on an image bump.
 _POSTIZ_MEASURED = [
     ("a & b", 9, 9),
     ("a < b", 8, 8),

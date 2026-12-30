@@ -144,8 +144,8 @@ _SOCIAL_POST_LOCK_NS: int = 0x50AC  # "SoAC" — social approve critical section
 # (HTTP 400 "post is too long, please fix it"), and its count is NOT Python's
 # ``len()``. Its posts service runs ``stripHtmlValidation('normal', content,
 # true)`` and then ``countLength(provider, stripped)``. Measured
-# against the pinned image (``postiz-app:v2.24.0``) by running those two
-# helpers under node in the container, 2026-10-04:
+# against the pinned image (``postiz-app:v2.31.0``) by running those two
+# helpers under node in the container, 2026-12-30:
 #
 # * The strip step round-trips plain text through parse5, which serializes a
 #   text node with ``&``, ``<``, ``>`` and U+00A0 escaped to ``&amp;``,

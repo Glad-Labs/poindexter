@@ -51,7 +51,8 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # libnvidia-ml.so.1 itself is injected by the NVIDIA runtime (the base image
 # grants the `utility` driver capability). Its own layer on purpose: adding it
 # to the list above would re-resolve every unpinned package there.
-RUN pip install --no-cache-dir nvidia-ml-py
+# The base image ships brotli 1.1.0, whose decoder has CVE-2026-111497.
+RUN pip install --no-cache-dir nvidia-ml-py "brotli>=1.2.1"
 
 # Pinned revision — bump deliberately, it changes how every clip looks.
 ARG RIFE_REV=78a62b7c2dd910536432d6c2c3a25e76f14fbf78

@@ -58,7 +58,8 @@ ARG COMFYUI_REF=v0.36.0
 RUN git clone --depth 1 --branch ${COMFYUI_REF} \
     https://github.com/comfyanonymous/ComfyUI.git /comfyui
 WORKDIR /comfyui
-RUN pip install --no-cache-dir -r requirements.txt
+# The base image ships brotli 1.1.0, whose decoder has CVE-2026-111497.
+RUN pip install --no-cache-dir -r requirements.txt "brotli>=1.2.1"
 
 # Model-path aliases (image fan-out): all-in-one checkpoints (FLUX-schnell)
 # share the mounted diffusion_models dir — see the yaml for why.

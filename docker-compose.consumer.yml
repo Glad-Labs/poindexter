@@ -1149,7 +1149,7 @@ services:
     # `python scripts/postiz_upgrade_check.py <image>`, which fails when the new
     # image's Prisma models and Mastra schemas disagree again. Runbook:
     # docs/operations/postiz.md.
-    image: ghcr.io/gitroomhq/postiz-app:v2.24.0
+    image: ghcr.io/gitroomhq/postiz-app:v2.31.0
     container_name: poindexter-postiz
     profiles: ["postiz"]
     restart: unless-stopped

@@ -186,7 +186,7 @@ A new `sentry_sdk.init` anywhere in the tree must pass
 `tests/unit/brain/test_sentry_scrub_init_sites.py` fails otherwise.
 
 Events stored before the fix keep what they captured until GlitchTip's 90-day
-retention (`GLITCHTIP_MAX_EVENT_LIFE_DAYS`) drops them. This query counts
+retention (`GLITCHTIP_RETENTION_DAYS`) drops them. This query counts
 events still holding a chat-webhook or bot token, without printing any:
 
 ```bash

@@ -1,6 +1,6 @@
 # Observability-sidecar liveness — promtail (log shipping), pyroscope
 # (continuous profiling), langfuse-worker (LLM trace processing),
-# glitchtip-worker (error ingest).
+# glitchtip-web (error ingest).
 #
 # Closes the monitoring blind spot in Glad-Labs/poindexter#1154: these
 # async sidecars had no liveness signal, so a silent crash went unnoticed
@@ -95,19 +95,18 @@ groups:
             Check `docker ps` and
             `docker logs poindexter-langfuse-worker --tail 100`.
 
-      # --- GlitchTip worker (Celery error ingest + beat) ---
-      - alert: GlitchtipWorkerDown
-        expr: absent(container_last_seen{name="poindexter-glitchtip-worker"})
+      # --- GlitchTip (one process since 7.0: web, error ingest, scheduler) ---
+      - alert: GlitchtipDown
+        expr: absent(container_last_seen{name="poindexter-glitchtip-web"})
         for: 5m
         labels:
           severity: critical
           category: infrastructure
         annotations:
-          summary: "GlitchTip worker is down — error ingest has stopped"
+          summary: "GlitchTip is down — error ingest has stopped"
           description: |
-            cAdvisor has not reported poindexter-glitchtip-worker for 5+ minutes
-            and `restart: unless-stopped` has not recovered it; the Celery
-            error-ingest/beat worker is not processing. Runtime exceptions from
-            worker / brain / voice will not surface in GlitchTip until it's back.
+            cAdvisor has not reported poindexter-glitchtip-web for 5+ minutes
+            and `restart: unless-stopped` has not recovered it. Runtime
+            exceptions from worker / brain / voice are lost until it's back.
             Check `docker ps` and
-            `docker logs poindexter-glitchtip-worker --tail 100`.
+            `docker logs poindexter-glitchtip-web --tail 100`.

@@ -51,7 +51,8 @@ RUN pip install --no-cache-dir --no-deps chatterbox-tts==0.1.7 && \
 # for this process without creating one. libnvidia-ml.so.1 itself is injected
 # by the NVIDIA runtime (the base image grants the `utility` driver
 # capability). Its own layer so the pinned list above is not re-resolved.
-RUN pip install --no-cache-dir nvidia-ml-py
+# The base image ships brotli 1.1.0, whose decoder has CVE-2026-111497.
+RUN pip install --no-cache-dir nvidia-ml-py "brotli>=1.2.1"
 
 RUN useradd -m appuser
 USER appuser

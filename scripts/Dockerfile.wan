@@ -48,7 +48,8 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir \
 # NVIDIA runtime (the base image grants the `utility` driver capability).
 # Its own layer on purpose: adding it to the list above would change that
 # RUN line and re-resolve every unpinned package in it on the next build.
-RUN pip install --no-cache-dir nvidia-ml-py
+# The base image ships brotli 1.1.0, whose decoder has CVE-2026-111497.
+RUN pip install --no-cache-dir nvidia-ml-py "brotli>=1.2.1"
 
 COPY wan-server.py /app/server.py
 

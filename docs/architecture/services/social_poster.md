@@ -121,7 +121,7 @@ costs five characters. On 2026-10-04 a hand-edited Bluesky draft of 297 by
 `&`, so only the count inflates.
 
 `social_drafts.postiz_counted_length(content, platform)` mirrors that count. It
-was checked against the pinned `postiz-app:v2.24.0` by running Postiz's own
+was checked against the pinned `postiz-app:v2.31.0` by running Postiz's own
 helpers under node in the container, and the measured table lives in
 `tests/unit/services/test_social_drafts.py` (re-measure on an image bump). Its
 one known undercount: on X a bare domain with no scheme (`x.ai`) counts at its
