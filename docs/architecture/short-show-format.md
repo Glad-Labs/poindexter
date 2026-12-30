@@ -19,7 +19,7 @@ Six shots, always in this order. Each has one narration line and one graphic.
 | #   | Shot       | On screen                                                      | Made by   |
 | --- | ---------- | -------------------------------------------------------------- | --------- |
 | 1   | The number | A card with the one figure the story turns on, and its source  | code      |
-| 2   | Who        | The presenter, with a tag naming who is involved               | presenter |
+| 2   | Who        | The presenter, with a tag naming the companies or the role     | presenter |
 | 3   | Context    | A card with two bars on one scale, or one fact                 | code      |
 | 4   | The thing  | The story's own picture with its credit, and up to three specs | see below |
 | 5   | The catch  | A card with what is not settled                                | code      |
@@ -79,6 +79,14 @@ approved.
   fact in `context_main`, and shot 3 is a `statement` card.
 - **Source.** Every outlet the credit names must appear in the page or its
   address.
+- **No person's name over the presenter.** Shots 2 and 6 put a tag over the
+  presenter's face, and a name there reads as that face's name. On the Linux 7.5
+  Short (2026-12-29) "Kiryl Shutsemau, Meta engineer" captioned the presenter.
+  The form lists the people the story names in `people`, and a tag that carries
+  a full name or a surname from it is refused; the tag names the company or the
+  role ("A Meta engineer"), and the narration may still say the name. The check
+  is only as good as the list: a person the model leaves out of `people` is not
+  caught.
 - **Length.** A field over its limit is refused, never cut.
 
 A story with no figure to lead on makes the model answer `{"fits": false}`.

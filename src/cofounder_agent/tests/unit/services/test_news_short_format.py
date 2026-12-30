@@ -32,6 +32,7 @@ CORPUS = [TITLE, "", SOURCE]
 
 def _form(**changes: Any) -> dict[str, Any]:
     form: dict[str, Any] = {
+        "people": [],
         "kicker": "Intel · Crescent Island",
         "figure": "$22B",
         "figure_label": "in AI chip commitments, reportedly",
@@ -75,6 +76,40 @@ def with_presenter(monkeypatch):
     policy = dataclasses.replace(base, human_subjects="allow", presenter_available=True)
     monkeypatch.setattr(msp, "resolve_media_policy", lambda *_a, **_kw: policy)
     return policy
+
+
+class TestNoPersonOverThePresenter:
+    @pytest.mark.parametrize("top", ["Kiryl Shutsemau, Meta engineer", "Shutsemau, Meta engineer", "KIRYL SHUTSEMAU"])
+    def test_a_name_on_the_who_tag_is_refused(self, top):
+        with pytest.raises(nsf.FormError, match="must not name Kiryl Shutsemau"):
+            _clean(people=["Kiryl Shutsemau"], who_top=top)
+
+    def test_a_name_in_the_tags_main_text_or_the_takeaway_is_refused(self):
+        with pytest.raises(nsf.FormError, match="who_top and who_main must not name"):
+            _clean(people=["Lip-Bu Tan"], who_main="Lip-Bu Tan wants 2M+", who_accent="2M+")
+        with pytest.raises(nsf.FormError, match="close_main must not name"):
+            _clean(people=["Lip-Bu Tan"], close_main="Tan has nothing signed.", close_accent="nothing signed.")
+
+    def test_a_name_is_reported_with_the_length_fault_not_after_it(self):
+        with pytest.raises(nsf.FormError, match="must not name Kiryl Shutsemau") as exc:
+            _clean(people=["Kiryl Shutsemau"], who_main="Kiryl Shutsemau removed redundant code for faster memory", who_accent="")
+        assert "a 'tag' holds 40" in str(exc.value)
+
+    def test_a_role_passes_and_the_narration_may_say_the_name(self):
+        form = _clean(people=["Kiryl Shutsemau"], who_top="A Meta engineer", line_2="Kiryl Shutsemau wrote the patch.")
+        assert form.who["top"] == "A Meta engineer" and "Shutsemau" in form.lines[1]
+
+    def test_a_surname_that_is_the_storys_company_is_the_company(self):
+        assert nsf.person_on_tag("Dell · Nvidia", ["Michael Dell"], companies="Dell · PowerEdge") == ""
+        assert nsf.person_on_tag("Michael Dell", ["Michael Dell"], companies="Dell · PowerEdge") == "Michael Dell"
+
+    def test_part_of_a_word_is_not_a_name(self):
+        assert nsf.person_on_tag("Standard chips", ["Lip-Bu Tan"]) == ""
+
+    @pytest.mark.parametrize("people", [None, "Kiryl Shutsemau", [1]])
+    def test_the_list_of_people_is_required(self, people):
+        with pytest.raises(nsf.FormError, match="people must list"):
+            _clean(people=people)
 
 
 class TestNumbers:
@@ -200,7 +235,7 @@ class TestShotList:
         assert all(s.line for s in shot_list.shots)
         assert shot_list.shots[1].overlays[0]["main"] == "want 2M+ chips"
         assert shot_list.shots[5].overlays[0]["foot"] == "Source: Reuters, via Tom's Hardware"
-        assert nsf.is_format_list(dump) and dump["director_prompt_version"] == "number-v2"
+        assert nsf.is_format_list(dump) and dump["director_prompt_version"] == "number-v3"
         assert round(sum(s.duration_s for s in shot_list.shots), 2) == shot_list.total_duration_s
 
     def test_labels_name_the_word_they_appear_on(self, with_presenter):

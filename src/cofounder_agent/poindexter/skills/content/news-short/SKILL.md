@@ -123,8 +123,10 @@ THE SIX SHOTS
 1. THE NUMBER. A full-screen card with the one figure the story turns on: a
    single number, the most striking one the story states, never a range.
    line_1 says the news in one sentence: who did what.
-2. WHO. The presenter, on camera, names who is involved. line_2 is at most
-   {presenter_words} words.
+2. WHO. The presenter, on camera, says who is involved. line_2 is at most
+   {presenter_words} words, and may name a person. The text on screen names
+   companies, or a person by role ("A Meta engineer"): a person's name there
+   would read as the presenter's own.
 3. CONTEXT. A card with two bars that make the figure mean something: before
    and after, one company against another, wanted against available. Both bars
    measure the same thing in the same unit. line_3 says the comparison.
@@ -158,13 +160,14 @@ RULES
 Return ONE JSON object with exactly these keys:
 
 {{
+  "people": ["the full name of every person the story names; [] when it names none"],
   "kicker": "company and product, at most 40 characters",
   "figure": "the figure, at most 10 characters",
   "figure_label": "what the figure is, at most 70 characters",
   "source": "who reported it, at most 48 characters",
   "line_1": "…",
-  "who_top": "the names, at most 48 characters",
-  "who_main": "what they did or want, at most 40 characters",
+  "who_top": "the companies, or the person's role, at most 48 characters",
+  "who_main": "what they did or want, naming no person, at most 40 characters",
   "who_accent": "the part of who_main to highlight, copied from it exactly",
   "line_2": "…",
   "compare_kicker": "what the bars compare, or what the fact is about, at most 40 characters",
@@ -182,7 +185,7 @@ Return ONE JSON object with exactly these keys:
   "catch_bars": [{{"label": "at most 40 characters", "value": 0, "text": "at most 20 characters"}}],
   "catch_facts": ["at most 38 characters each, up to 3"],
   "line_5": "…",
-  "close_main": "the takeaway as it appears on screen, at most 40 characters",
+  "close_main": "the takeaway as it appears on screen, naming no person, at most 40 characters",
   "close_accent": "the part of close_main to highlight, copied from it exactly",
   "line_6": "…"
 }}

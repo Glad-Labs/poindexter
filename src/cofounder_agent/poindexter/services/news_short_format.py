@@ -8,7 +8,7 @@ a format, and fills it in.
 "The number" is the first format (`docs/architecture/short-show-format.md`):
 
     1 number card      the figure that is the story, and its source
-    2 presenter        who is involved, named on screen
+    2 presenter        who is involved, by company or role, never by a person's name
     3 context card     one comparison that makes the figure mean something, or
                        one fact when the story compares it with nothing
     4 the thing        the story's own picture (else one illustration), with specs
@@ -26,6 +26,11 @@ script goes through ``news_shorts.clean_script`` like any news Short. The
 graphics are stricter than the script check alone: "$22B" must match a
 "$22 billion" in the source, at that magnitude, and a bar's length comes from
 a number that is in its own label.
+
+**No graphic over the presenter names a person.** A name beside a face reads
+as that face's name, and the presenter is nobody in the story. The form lists
+the people the story names (``people``), and a tag that carries one is refused
+(:func:`person_on_tag`).
 
 A story that does not fit (no figure) makes the model answer
 ``{"fits": false}``, and the Short is made the old way. So does a form that
@@ -53,7 +58,7 @@ TEMPLATES: tuple[str, ...] = ("number",)
 #: ``VideoShotList.director_model`` prefix of a list built here. The director
 #: and review stages leave such a list alone.
 FORMAT_MODEL_PREFIX = "format:"
-PROMPT_VERSION = "number-v2"
+PROMPT_VERSION = "number-v3"
 LINE_KEYS: tuple[str, ...] = ("line_1", "line_2", "line_3", "line_4", "line_5", "line_6")
 _PRESENTER_LINES = ("line_2", "line_6")
 _MIN_LINE_WORDS = 4
@@ -297,6 +302,31 @@ class Form:
         }
 
 
+def _words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", text.casefold())
+
+
+def _has_run(words: list[str], run: list[str]) -> bool:
+    return any(words[i:i + len(run)] == run for i in range(len(words) - len(run) + 1))
+
+
+def person_on_tag(text: str, people: list[str], *, companies: str = "") -> str:
+    """The first of ``people`` that ``text`` names, or ``""``.
+
+    A full name counts, and so does a surname alone ("Shutsemau, Meta
+    engineer"). A surname that is also in ``companies`` (the kicker) is the
+    company: "Dell" on a story about Dell is not Michael Dell.
+    """
+    shown, company_words = _words(text), _words(companies)
+    for person in people:
+        name = _words(person)
+        if not name:
+            continue
+        if _has_run(shown, name) or (name[-1] in shown and name[-1] not in company_words):
+            return person
+    return ""
+
+
 def _json_object(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
     start, end = text.find("{"), text.rfind("}")
@@ -368,6 +398,21 @@ def clean_form(raw: str, *, corpus: list[str], url: str, site_config: Any) -> Fo
         _script, reason = clean_script(" ".join(lines), corpus=corpus, min_words=min_words, max_words=max_words)
         if reason:
             faults.append(f"the six lines read together fail: {reason}")
+
+    # Read from the reply, not the checked specs: a tag that is also too long has
+    # no spec, and its name would wait for the next correction to be reported.
+    people = data.get("people")
+    if not isinstance(people, list) or not all(isinstance(p, str) for p in people):
+        faults.append("people must list the full name of every person the story names, or be []")
+    else:
+        for keys in (("who_top", "who_main"), ("close_main",)):
+            text = " | ".join(str(data.get(key) or "") for key in keys)
+            person = person_on_tag(text, people, companies=str(data.get("kicker") or ""))
+            if person:
+                faults.append(
+                    f"{' and '.join(keys)} must not name {person}: the text sits over the presenter's face and "
+                    "reads as the presenter's own name; name the company or the role instead"
+                )
 
     source = " ".join(str(data.get("source") or "").split())
     if not source or len(source) > 48:
