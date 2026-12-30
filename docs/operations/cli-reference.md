@@ -332,21 +332,21 @@ poindexter posts get my-post-slug --json
 ### `posts publish <post_id>` / `posts archive <post_id>` / `posts unpublish <post_id>`
 
 ```bash
-poindexter posts publish 481           # status='published', published_at=now
-poindexter posts archive 481           # status='archived' (soft delete); the
-                                       # live site drops it on the next static
-                                       # rebuild / hourly ISR revalidation
-poindexter posts unpublish 481         # IMMEDIATE takedown: status published->draft
-                                       # AND retire the post's static JSON + bust
-                                       # its ISR cache, so the live site drops it now
+poindexter posts publish 481           # status='published', dated now (a post that
+                                       # is already published keeps its date)
+poindexter posts archive 481           # status='archived' (soft delete), and off
+                                       # the live site
+poindexter posts unpublish 481         # status='draft', its task back to 'approved',
+                                       # and off the live site
 ```
 
-Reach for `unpublish` to roll back a wrong/bad publish right away — it reverts
-the post to `draft` **and** pulls its JSON from storage + revalidates, so the
-page stops being served immediately (unlike `archive`/the PATCH `status` flip,
-which only changes the column and waits for the next rebuild to drop the post).
-Idempotent: a post that isn't currently published reports `No change`. Also
-exposed as `POST /api/posts/{post_id}/unpublish`.
+`archive` and `unpublish` both remove the page and drop the post from the
+listings, feed and sitemap before the command returns. Use `unpublish` to roll
+back a bad publish you mean to fix, and `archive` to file a post away. If the
+change was saved but the site could not be updated, the command prints a warning,
+and the scheduled export jobs retry within 30 minutes. `unpublish` on a post that
+isn't published reports `No change`. It is also exposed as
+`POST /api/posts/{post_id}/unpublish`.
 
 ### `posts retitle <post_id> <title>`
 

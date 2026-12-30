@@ -46,6 +46,18 @@ async def test_an_unpublished_or_missing_post_is_left_alone(row, reason):
 
 
 @pytest.mark.asyncio
+async def test_a_post_just_taken_down_is_exported_so_the_site_drops_it():
+    """`posts archive` changed the column and left the page up for the sweep to find."""
+    pool = _pool({"slug": "kumo", "status": "archived"})
+    sc = MagicMock()
+    with patch("poindexter.services.static_export_service.export_post", new=AsyncMock(return_value=True)) as exp, \
+         patch("poindexter.services.revalidation_service.trigger_isr_revalidate", new=AsyncMock(return_value=True)):
+        out = await refresh_live_post(pool, "p1", site_config=sc, was_published=True)
+    exp.assert_awaited_once_with(pool, "kumo", site_config=sc)
+    assert out["refreshed"] is True
+
+
+@pytest.mark.asyncio
 async def test_a_failed_export_is_reported_not_raised():
     pool = _pool({"slug": "kumo", "status": "published"})
     with patch("poindexter.services.static_export_service.export_post", new=AsyncMock(side_effect=RuntimeError("r2 down"))), \

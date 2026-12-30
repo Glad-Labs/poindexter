@@ -498,6 +498,7 @@ class TestPostUpdateValidation:
     def test_publish_sets_published_at(self):
         """Setting status to 'published' without published_at should auto-set it."""
         pool, conn = _make_pool_mock()
+        conn.fetchrow = AsyncMock(return_value={"slug": "s", "status": "draft"})
         # Full UUID → the prefix resolver short-circuits (no lookup), so the
         # PATCH reaches the UPDATE path.
         with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):

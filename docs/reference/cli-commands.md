@@ -298,7 +298,7 @@ Query and manage published/draft blog posts.
 | `poindexter posts edit-body <SLUG>` | Edit a post's body by slug, and push a published post to the live site. | `--find` `--replace` `--all` `--from-file` `--seo-title` `--seo-description` `--excerpt` `--backup-dir` `--dry-run` |
 | `poindexter posts get <SLUG>` | Show a single post by slug. | `--content` `--json` |
 | `poindexter posts list` | List posts with pagination. | `--limit` `--offset` `--include-drafts` `--json` |
-| `poindexter posts publish <POST_ID>` | Mark a post as published (full id or 8-char prefix; sets status='published', published_at=now). |  |
+| `poindexter posts publish <POST_ID>` | Mark a post as published (full id or 8-char prefix; dated now unless it already is). |  |
 | `poindexter posts retitle <POST_ID> <TITLE>` | Change a post's title (full id or 8-char prefix; e.g. to remove first-person pronouns). |  |
 | `poindexter posts search <QUERY...>` | Search posts. Default is title/content substring; --semantic uses pgvector. | `--limit` `--semantic` `--json` |
 | `poindexter posts seo-titles` | List live posts whose SEO &lt;title&gt; is over 60 chars, with a replacement. | `--apply` `--json` |

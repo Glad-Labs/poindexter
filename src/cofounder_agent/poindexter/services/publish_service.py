@@ -2265,6 +2265,7 @@ async def refresh_live_post(
     post_id: str,
     *,
     site_config: SiteConfig,
+    was_published: bool = False,
 ) -> dict[str, Any]:
     """Make an edit to a published post reach the live site.
 
@@ -2272,13 +2273,19 @@ async def refresh_live_post(
     alone (the PATCH route, ``poindexter posts retitle``) changed nothing a
     reader sees; on 2026-10-18 a retitle sat in the DB until the post was
     re-exported by hand. This re-exports the post and busts its ISR cache, the
-    same two steps a publish runs. A post that is not published is left alone.
+    same two steps a publish runs. A post that is not published is left alone,
+    unless ``was_published`` says the edit is what took it down: the export then
+    removes its page and drops it from the listings, feed and sitemap.
     """
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT slug, status FROM posts WHERE id::text = $1", str(post_id),
         )
-    if row is None or row["status"] != "published" or not row["slug"]:
+    if (
+        row is None
+        or not row["slug"]
+        or (row["status"] != "published" and not was_published)
+    ):
         return {"refreshed": False, "reason": "not_published" if row else "post_not_found"}
     slug = row["slug"]
     from poindexter.services.static_export_service import export_post
@@ -2303,13 +2310,10 @@ async def unpublish_post(
 
     The inverse of ``publish_now``. Flips ``status`` ``published`` → ``draft``
     (+ reverts the linked ``pipeline_tasks`` row ``published`` → ``approved``,
-    one transaction), then retires the post's static JSON from storage and
-    busts its ISR cache via ``_retire_slug`` so the live site drops it
-    immediately — no wait for the next full static rebuild or the hourly ISR
-    backstop. The PATCH route flips ``posts.status`` but never retires R2 /
-    revalidates, so a status change alone leaves the post served from storage;
-    this is the missing one-step takedown (cf. the 2026-05-26 unauthorized
-    auto-publish incident).
+    one transaction), then removes the page, drops the post from the
+    listings, feed and sitemap, and busts the site cache (``refresh_live_post``)
+    so the live site drops it immediately. ``result["live"]`` says whether that
+    worked. Added after the 2026-05-26 unauthorized auto-publish incident.
 
     Refuses (idempotent no-op) when the post isn't currently published.
     ``site_config`` is resolved from the process container when not injected.
@@ -2380,17 +2384,13 @@ async def unpublish_post(
     result["slug"] = slug
     logger.info("[publish_service] unpublish_post: post %s → draft", post_id)
 
-    # Retire the static JSON + bust ISR so the live site drops the post NOW.
-    # Best-effort: a cleanup failure must not mask the completed status flip.
-    try:
-        from poindexter.services.static_export_service import _retire_slug
-
-        await _retire_slug(slug, site_config=_sc)
+    # A failure here must not mask the completed status flip, so it is reported
+    # in the result; the half-hourly orphan sweep then removes the page.
+    result["live"] = await refresh_live_post(
+        pool, post_id, site_config=_sc, was_published=True,
+    )
+    if result["live"].get("refreshed"):
         result["hooks"].append("retired")
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "[publish_service] unpublish_post retire failed (non-fatal): %s", e,
-        )
 
     return result
 

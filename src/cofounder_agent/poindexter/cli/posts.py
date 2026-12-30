@@ -287,6 +287,9 @@ def posts_get(slug: str, content: bool, json_output: bool) -> None:
 
     if json_output:
         if not content and isinstance(p, dict):
+            body = p.get("data")
+            if isinstance(body, dict):
+                p = {**p, "data": {k: v for k, v in body.items() if k != "content"}}
             p = {k: v for k, v in p.items() if k != "content"}
         click.echo(json.dumps(p, indent=2, default=str))
         return
@@ -358,6 +361,18 @@ def write_post_backup(post: dict, backup_dir: str) -> str:
     return path
 
 
+def _warn_if_site_is_stale(result: dict) -> None:
+    """Say so when the change was saved but didn't reach the live site."""
+    live = result.get("live") or {}
+    if live.get("refreshed") or live.get("reason") == "not_published":
+        return
+    click.secho(
+        f"Warning: saved, but the live site was NOT updated: {live}. The "
+        "scheduled export jobs retry it within 30 minutes.",
+        fg="yellow", err=True,
+    )
+
+
 async def _unpublish_post(post_id: str) -> dict:
     async with WorkerClient() as c:
         resp = await c.post(f"/api/posts/{post_id}/unpublish", json={})
@@ -367,13 +382,14 @@ async def _unpublish_post(post_id: str) -> dict:
 @posts_group.command("publish")
 @click.argument("post_id")
 def posts_publish(post_id: str) -> None:
-    """Mark a post as published (full id or 8-char prefix; sets status='published', published_at=now)."""
+    """Mark a post as published (full id or 8-char prefix; dated now unless it already is)."""
     try:
         p = _run(_patch_post(post_id, {"status": "published"}))
     except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     click.secho(f"Published: {post_id}  status={p.get('status', '?')}", fg="green")
+    _warn_if_site_is_stale(p)
 
 
 @posts_group.command("archive")
@@ -386,6 +402,7 @@ def posts_archive(post_id: str) -> None:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     click.secho(f"Archived: {post_id}  status={p.get('status', '?')}", fg="yellow")
+    _warn_if_site_is_stale(p)
 
 
 @posts_group.command("unpublish")
@@ -393,10 +410,9 @@ def posts_archive(post_id: str) -> None:
 def posts_unpublish(post_id: str) -> None:
     """Take a published post offline (full id or 8-char prefix).
 
-    Immediate rollback for a wrong/bad publish: reverts published->draft AND
-    retires the post's static JSON + busts its ISR cache, so the live site
-    drops it now. Unlike `archive` (which only flips the status column), this
-    pulls the post from storage so it stops being served immediately.
+    Immediate rollback for a wrong/bad publish: reverts the post to draft and
+    its task to approved, and removes it from the live site. `archive` also
+    removes it, but files the post away instead of returning it to draft.
     """
     try:
         r = _run(_unpublish_post(post_id))
@@ -406,9 +422,10 @@ def posts_unpublish(post_id: str) -> None:
     if r.get("unpublished"):
         slug = r.get("slug", "?")
         click.secho(
-            f"Unpublished: {post_id}  status=draft  (slug '{slug}' retired from live site)",
+            f"Unpublished: {post_id}  status=draft  (slug '{slug}')",
             fg="yellow",
         )
+        _warn_if_site_is_stale(r)
     else:
         click.secho(
             f"No change: {post_id}  ({r.get('reason', 'not currently published')})",

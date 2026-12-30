@@ -218,11 +218,11 @@ class PostsService:
 
         return {"data": post, "meta": {"tags": tags, "category": category}}
 
-    async def get_slug(self, post_id: str) -> str | None:
-        """The post's current slug, or ``None`` when there is no such post."""
+    async def get_slug_and_status(self, post_id: str) -> dict[str, Any] | None:
+        """The post's current ``slug`` and ``status``, or ``None`` when there is no such post."""
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT slug FROM posts WHERE id = $1", post_id)
-        return row["slug"] if row else None
+            row = await conn.fetchrow("SELECT slug, status FROM posts WHERE id = $1", post_id)
+        return {"slug": row["slug"], "status": row["status"]} if row else None
 
     async def delete_post(self, post_id: str) -> dict[str, Any] | None:
         """Delete a post by ID. Returns ``{"slug": ...}``, or ``None`` if not found.

@@ -684,7 +684,7 @@ class TestUpdatePost:
     def test_a_changed_slug_retires_the_old_public_file(self, new_slug, retired):
         conn = MagicMock()
         conn.execute = AsyncMock(return_value="UPDATE 1")
-        conn.fetchrow = AsyncMock(return_value={"slug": "same"})
+        conn.fetchrow = AsyncMock(return_value={"slug": "same", "status": "published"})
         cm = MagicMock()
         cm.__aenter__ = AsyncMock(return_value=conn)
         cm.__aexit__ = AsyncMock(return_value=None)
@@ -770,6 +770,7 @@ class TestUpdatePost:
     def test_scheduled_with_future_date_succeeds(self):
         conn = MagicMock()
         conn.execute = AsyncMock(return_value="UPDATE 1")
+        conn.fetchrow = AsyncMock(return_value={"slug": "s", "status": "draft"})
         cm = MagicMock()
         cm.__aenter__ = AsyncMock(return_value=conn)
         cm.__aexit__ = AsyncMock(return_value=None)
@@ -1415,4 +1416,37 @@ class TestUpdatePostRefreshesLiveSite:
             )
         assert resp.status_code == 200
         assert resp.json()["live"]["refreshed"] is True
-        _stub_live_refresh.assert_awaited_once_with(pool, POST_UUID, site_config="SC")
+        _stub_live_refresh.assert_awaited_once_with(
+            pool, POST_UUID, site_config="SC", was_published=False,
+        )
+
+    @pytest.mark.parametrize(
+        ("was", "now", "told_it_was_live", "dated"),
+        [
+            ("published", "archived", True, False),
+            ("draft", "archived", False, False),
+            ("draft", "published", False, True),
+            # `posts publish` on a live post used to move its date to today.
+            ("published", "published", True, False),
+        ],
+    )
+    def test_a_status_change_knows_whether_the_post_was_live(
+        self, _stub_live_refresh, was, now, told_it_was_live, dated,
+    ):
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="UPDATE 1")
+        conn.fetchrow = AsyncMock(return_value={"slug": "kumo", "status": was})
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+        with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            resp = TestClient(_build_app()).patch(
+                f"/api/posts/{POST_UUID}", json={"status": now},
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == now
+        assert _stub_live_refresh.await_args.kwargs["was_published"] is told_it_was_live
+        assert ("published_at" in conn.execute.await_args.args[0]) is dated

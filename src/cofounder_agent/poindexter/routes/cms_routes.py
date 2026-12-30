@@ -337,7 +337,9 @@ async def update_post(
 
     When status is set to 'scheduled', published_at must be a valid future
     ISO 8601 datetime. When status is 'published' and published_at is not
-    provided, it defaults to the current UTC time.
+    provided, it defaults to the current UTC time, except on a post that is
+    already published, which keeps its date. A post this takes out of
+    'published' is removed from the live site before the call returns.
     """
     try:
         allowed = {
@@ -395,10 +397,6 @@ async def update_post(
                     status_code=400,
                     detail="published_at must be a future datetime when status is 'scheduled'",
                 )
-        # When publishing immediately, set published_at to now if not provided
-        elif filtered.get("status") == "published" and "published_at" not in filtered:
-            filtered["published_at"] = datetime.now(timezone.utc)
-
         # Validate column identifiers to prevent SQL injection
         from poindexter.utils.sql_safety import SQLIdentifierValidator
 
@@ -414,6 +412,23 @@ async def update_post(
             pool, table="posts", column="id", value=post_id, noun="post"
         )
 
+        before = (
+            await PostsService(pool=pool).get_slug_and_status(post_id)
+            if filtered.keys() & {"slug", "status"}
+            else None
+        )
+        old_slug = before["slug"] if before else None
+        was_published = before is not None and before["status"] == "published"
+
+        # Publishing now sets published_at to now, unless the post already is
+        # published: running `posts publish` twice must not re-date it.
+        if (
+            filtered.get("status") == "published"
+            and "published_at" not in filtered
+            and not was_published
+        ):
+            filtered["published_at"] = datetime.now(timezone.utc)
+
         set_parts = []
         params = []
         for i, (raw_col, val) in enumerate(filtered.items(), 1):
@@ -422,9 +437,6 @@ async def update_post(
             params.append(val)
         params.append(post_id)
         set_clause = ", ".join(set_parts)
-        old_slug = (
-            await PostsService(pool=pool).get_slug(post_id) if "slug" in filtered else None
-        )
 
         async with pool.acquire() as conn:
             result = await conn.execute(
@@ -437,13 +449,18 @@ async def update_post(
         # reaches readers only once it is re-exported (publish_service).
         from poindexter.services.publish_service import refresh_live_post
 
-        live = await refresh_live_post(pool, post_id, site_config=site_config_dep)
-        if old_slug and old_slug != filtered["slug"]:
+        live = await refresh_live_post(
+            pool, post_id, site_config=site_config_dep, was_published=was_published,
+        )
+        if old_slug and old_slug != filtered.get("slug", old_slug):
             # No row carries the old slug any more, so nothing else retires it.
             from poindexter.services.static_export_service import _retire_slug
 
             await _retire_slug(old_slug, site_config=site_config_dep)
-        return {"success": True, "message": "Post updated", "live": live}
+        body = {"success": True, "message": "Post updated", "live": live}
+        if "status" in filtered:
+            body["status"] = filtered["status"]
+        return body
     except HTTPException:
         raise
     except Exception as e:
@@ -458,10 +475,8 @@ async def unpublish_post_route(
 ):
     """Take a published post offline — immediate rollback for a bad publish.
 
-    Flips ``status`` ``published`` → ``draft`` and retires the post's static
-    JSON from storage + busts its ISR cache, so the live site drops it
-    immediately (the PATCH route flips the column but leaves the post served
-    from storage). Idempotent: a post that isn't currently published returns
+    Flips ``status`` ``published`` → ``draft`` (and its task back to
+    ``approved``) and removes the post from the live site. Idempotent: a post that isn't currently published returns
     ``unpublished: false`` with a reason. Accepts a full UUID or 8-char prefix.
     """
     try:

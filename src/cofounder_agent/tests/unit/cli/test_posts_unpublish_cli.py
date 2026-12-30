@@ -35,6 +35,24 @@ def test_unpublish_success_prints_retired_message(runner):
     assert "bad-post" in result.output
 
 
+@pytest.mark.parametrize(
+    ("command", "helper", "answer"),
+    [
+        ("archive", "_patch_post", {"status": "archived"}),
+        ("publish", "_patch_post", {"status": "published"}),
+        ("unpublish", "_unpublish_post", {"unpublished": True, "slug": "s"}),
+    ],
+)
+@pytest.mark.parametrize("refreshed", [True, False])
+def test_a_change_the_site_did_not_get_is_called_out(runner, command, helper, answer, refreshed):
+    fake = AsyncMock(return_value={**answer, "live": {"refreshed": refreshed, "slug": "s"}})
+    with patch(f"poindexter.cli.posts.{helper}", new=fake):
+        result = runner.invoke(posts_group, [command, "550e8400"])
+    assert result.exit_code == 0, result.output
+    assert "?" not in result.output
+    assert ("NOT updated" in result.output) is not refreshed
+
+
 def test_unpublish_noop_prints_no_change(runner):
     fake = AsyncMock(
         return_value={"unpublished": False, "reason": "not_published"}

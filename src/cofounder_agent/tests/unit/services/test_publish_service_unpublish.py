@@ -3,13 +3,9 @@ takedown / immediate-rollback path (poindexter#684).
 
 ``unpublish_post`` is the inverse of ``publish_now``: it flips a live post
 ``published`` → ``draft`` (and reverts the linked ``pipeline_tasks`` row
-``published`` → ``approved`` to keep the seam in lockstep), then retires the
-post's static JSON from storage and busts its ISR cache via ``_retire_slug``
-so the live site drops it immediately — instead of waiting for the next full
-static rebuild or the hourly ISR backstop. This is the missing rollback the
-2026-05-26 unauthorized auto-publish incident exposed: the PATCH route flips
-``posts.status`` but never retires R2 or revalidates, so a bad post stays
-served from R2 even after its status is changed.
+``published`` → ``approved`` to keep the seam in lockstep), then exports the
+slug, which removes the page and rebuilds the listings, feed and sitemap
+without it.
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -46,6 +42,14 @@ def _make_pool(post_row, *, flip="UPDATE 1"):
 
 @pytest.mark.unit
 class TestUnpublishPost:
+    @pytest.fixture(autouse=True)
+    def _no_revalidate(self):
+        with patch(
+            "poindexter.services.revalidation_service.trigger_isr_revalidate",
+            new=AsyncMock(return_value=True),
+        ):
+            yield
+
     @pytest.mark.asyncio
     async def test_unpublishes_published_post_and_retires_slug(self):
         from poindexter.services.publish_service import unpublish_post
@@ -55,15 +59,16 @@ class TestUnpublishPost:
             flip="UPDATE 1",
         )
         with patch(
-            "poindexter.services.static_export_service._retire_slug",
-            new=AsyncMock(),
+            "poindexter.services.static_export_service.export_post",
+            new=AsyncMock(return_value=True),
         ) as retire:
             result = await unpublish_post(pool, "post-1", site_config=_TEST_SC)
 
         assert result["unpublished"] is True
         assert result["slug"] == "bad-post"
         assert "retired" in result["hooks"]
-        retire.assert_awaited_once_with("bad-post", site_config=_TEST_SC)
+        # The export removes the page AND rebuilds the listings, feed and sitemap.
+        retire.assert_awaited_once_with(pool, "bad-post", site_config=_TEST_SC)
         # The status-flip UPDATE (posts → draft) + the pipeline_tasks sync both
         # run inside the one transaction.
         assert conn.execute.await_count == 2
@@ -74,8 +79,8 @@ class TestUnpublishPost:
 
         pool, conn = _make_pool(None)
         with patch(
-            "poindexter.services.static_export_service._retire_slug",
-            new=AsyncMock(),
+            "poindexter.services.static_export_service.export_post",
+            new=AsyncMock(return_value=True),
         ) as retire:
             result = await unpublish_post(pool, "ghost", site_config=_TEST_SC)
 
@@ -95,8 +100,8 @@ class TestUnpublishPost:
             flip="UPDATE 0",
         )
         with patch(
-            "poindexter.services.static_export_service._retire_slug",
-            new=AsyncMock(),
+            "poindexter.services.static_export_service.export_post",
+            new=AsyncMock(return_value=True),
         ) as retire:
             result = await unpublish_post(pool, "post-2", site_config=_TEST_SC)
 
@@ -113,7 +118,7 @@ class TestUnpublishPost:
             flip="UPDATE 1",
         )
         with patch(
-            "poindexter.services.static_export_service._retire_slug",
+            "poindexter.services.static_export_service.export_post",
             new=AsyncMock(side_effect=RuntimeError("R2 down")),
         ):
             result = await unpublish_post(pool, "post-3", site_config=_TEST_SC)
@@ -121,3 +126,4 @@ class TestUnpublishPost:
         # Status already flipped → report success even though retire blew up.
         assert result["unpublished"] is True
         assert "retired" not in result["hooks"]
+        assert result["live"]["refreshed"] is False
