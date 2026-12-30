@@ -35,6 +35,8 @@ _BACKUP_IMAGE = "poindexter-backup:latest"
 # The postgres container the one-shot gate joins (compose container_name) so its
 # pg_dump reaches postgres over the compose network, same as the runner.
 _POSTGRES_CONTAINER = "poindexter-postgres-local"
+_OFFSITE_CONTAINER = "poindexter-backup-offsite"
+_OFFSITE_RUNNER = "/app/run-offsite.sh"  # scripts/backup-offsite/run.sh in the image
 _RUNNER_PG_HOST = "postgres-local"  # compose PG_HOST on the backup services
 _RUNNER_PG_PORT = "5432"  # compose PG_PORT
 # These MUST match the runner's snapshot identity so restic's (host, paths)
@@ -121,7 +123,7 @@ def _streaming_backup_cmd(
     restic_host: str,
     source_tier: str,
     stdin_filename: str,
-    env: dict[str, str],
+    env_names: list[str],
 ) -> list[str]:
     """Build the one-shot ``docker run … sh -c 'pg_dump -Z0 | restic --stdin'``.
 
@@ -131,8 +133,8 @@ def _streaming_backup_cmd(
     tags — so the wizard's first snapshot is a valid parent for the runner's
     first tick (which then dedupes instead of re-ingesting the whole dump).
 
-    Secrets ride in through ``-e KEY=VALUE`` (like the sibling ``_run_restic``),
-    never interpolated into the shell string. ``set -o pipefail`` propagates a
+    Secrets are named with ``-e KEY`` (like the sibling ``_run_restic``) and read
+    by docker from its own environment, never written into the command. ``set -o pipefail`` propagates a
     pg_dump failure through the pipe so a half-streamed dump fails the gate
     rather than saving a truncated snapshot (the runner relies on the same).
     """
@@ -146,8 +148,8 @@ def _streaming_backup_cmd(
         f"--tag poindexter --tag {q(source_tier)}"
     )
     cmd = ["docker", "run", "--rm", "--network", network]
-    for key, value in env.items():
-        cmd += ["-e", f"{key}={value}"]
+    for name in env_names:
+        cmd += ["-e", name]
     cmd += ["--entrypoint", "sh", image, "-c", pipeline]
     return cmd
 
@@ -240,8 +242,14 @@ def _run_restic(
     *,
     env: dict[str, str],
     source_mount: str | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """``docker run --rm <image> -r <repo> <args>`` with creds passed as env.
+
+    The command names the variables and docker reads their values from its own
+    environment, so no credential shows in ``ps`` or in a timeout's traceback.
+    No time limit by default: a check reads part of the repository back, and
+    how long that takes depends on its size and the connection.
 
     When ``source_mount`` is set, bind it read-only at /data so
     ``restic backup /data/<tier>`` can read the host dumps from inside the
@@ -249,12 +257,14 @@ def _run_restic(
     wizard's repo is created by the same version that later writes to it.
     """
     cmd = ["docker", "run", "--rm"]
-    for k, v in env.items():
-        cmd += ["-e", f"{k}={v}"]
+    for name in env:
+        cmd += ["-e", name]
     if source_mount:
         cmd += ["-v", f"{source_mount}:/data:ro"]
     cmd += [image, "-r", repo, *args]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout, env={**os.environ, **env},
+    )
 
 
 def _docker_image_present(image: str) -> bool:
@@ -376,11 +386,21 @@ def _probe_append_only(
 
 
 def _host_backup_dir() -> str:
-    """Host directory holding Tier 1's pg_dumps (``daily/`` lives under here)."""
+    """Host directory holding Tier 1's pg_dumps (``daily/`` lives under here).
+
+    The compose files' order: ``POINDEXTER_BACKUP_DIR``, then ``auto`` under
+    the backup root (``poindexter_backup_root`` in bootstrap.toml, which
+    start-stack.sh exports), then the default under the home directory.
+    """
+    from poindexter.brain import bootstrap
+
     override = os.getenv("POINDEXTER_BACKUP_DIR")
     if override:
         return override
-    return str(Path.home() / ".poindexter" / "backups" / "auto")
+    root = os.getenv("POINDEXTER_BACKUP_ROOT") or bootstrap.get_bootstrap_value(
+        "poindexter_backup_root"
+    )
+    return str(Path(root or Path.home() / ".poindexter" / "backups") / "auto")
 
 
 # --- the wizard -------------------------------------------------------------
@@ -496,6 +516,7 @@ def backup_setup() -> None:
             "  streaming a fresh pg_dump into restic (matches the in-stack runner)…"
         )
         pg_user, pg_password, pg_database = _pg_creds_from_dsn(dsn)
+        gate_env = {**s3_env, "PGPASSWORD": pg_password}
         cmd = _streaming_backup_cmd(
             image=_BACKUP_IMAGE,
             repo=repo_url,
@@ -507,9 +528,11 @@ def backup_setup() -> None:
             restic_host=_RUNNER_RESTIC_HOST,
             source_tier=src_tier,
             stdin_filename=_RUNNER_STDIN_FILENAME,
-            env={**s3_env, "PGPASSWORD": pg_password},
+            env_names=list(gate_env),
         )
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, env={**os.environ, **gate_env},
+        )
         if res.returncode != 0:
             raise click.ClickException(
                 f"First backup failed — nothing saved as configured.\n{res.stderr}"
@@ -662,9 +685,7 @@ def _resolved_secret_env(dsn: str) -> dict[str, str]:
     return asyncio.run(_go())
 
 
-def _run_or_die(
-    dsn: str, restic_args: list[str], *, source_mount: str | None = None
-) -> str:
+def _run_or_die(dsn: str, restic_args: list[str]) -> str:
     """Resolve config + decrypt creds, then ``docker run restic`` or raise."""
     from ._bootstrap import ensure_secret_key
 
@@ -687,7 +708,7 @@ def _run_or_die(
     region = asyncio.run(_get_setting(dsn, "offsite_backup_s3_region"))
     if region:
         env["AWS_DEFAULT_REGION"] = region
-    res = _run_restic(image, repo, restic_args, env=env, source_mount=source_mount)
+    res = _run_restic(image, repo, restic_args, env=env)
     if res.returncode != 0:
         raise click.ClickException(f"restic failed:\n{res.stderr}")
     return res.stdout
@@ -695,19 +716,34 @@ def _run_or_die(
 
 @backup_group.command(name="run")
 def backup_run() -> None:
-    """Trigger an offsite backup now (manual; the in-stack runner does this on cron)."""
-    from poindexter.brain import bootstrap
+    """Run one offsite backup now, the same pass the scheduled runner makes.
 
-    dsn = bootstrap.resolve_database_url()
-    if not dsn:
-        raise click.ClickException("No database_url — run `poindexter setup` first.")
-    tier = asyncio.run(_get_setting(dsn, "offsite_backup_source_tier")) or "daily"
-    out = _run_or_die(
-        dsn,
-        ["backup", f"/data/{tier}", "--tag", "poindexter"],
-        source_mount=_host_backup_dir(),
+    Runs inside the backup-offsite container and shows its log: every
+    database, the volumes and the config, then the usual checks. Until
+    2026-12-30 this uploaded the folder of daily dumps instead, which covered
+    one database and none of the rest.
+    """
+    has_once = subprocess.run(
+        ["docker", "exec", _OFFSITE_CONTAINER, "grep", "-q", "-e", "--once", _OFFSITE_RUNNER],
+        capture_output=True, text=True, timeout=30,
     )
-    click.echo(out)
+    if has_once.returncode == 1:
+        # An image built before `--once` would ignore it and start a second
+        # copy of the service loop.
+        raise click.ClickException(
+            f"{_OFFSITE_CONTAINER} runs an older backup image without a one-off run. "
+            "Rebuild it: bash scripts/start-stack.sh up -d --build backup-offsite"
+        )
+    if has_once.returncode != 0:
+        raise click.ClickException(
+            f"{_OFFSITE_CONTAINER} is not running: {has_once.stderr.strip()}\n"
+            "Start it: bash scripts/start-stack.sh up -d backup-offsite"
+        )
+    res = subprocess.run(["docker", "exec", _OFFSITE_CONTAINER, _OFFSITE_RUNNER, "--once"])
+    if res.returncode != 0:
+        raise click.ClickException(
+            "The offsite backup did not fully succeed; the log above says which part failed."
+        )
     click.secho("Backup complete.", fg="green")
 
 

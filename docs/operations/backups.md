@@ -496,7 +496,7 @@ still referencing other files in the same bucket.
 
 ```bash
 poindexter backup status      # repo + last-backup / last-verify ages
-poindexter backup run         # trigger an offsite backup now
+poindexter backup run         # one full offsite pass now, in the backup-offsite container
 poindexter backup verify      # restic check --read-data-subset now
 poindexter backup snapshots   # list remote snapshots
 ```

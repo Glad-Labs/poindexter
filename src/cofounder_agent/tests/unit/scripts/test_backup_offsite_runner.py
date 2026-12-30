@@ -894,3 +894,73 @@ def test_genuinely_missing_artifact_still_pages(tmp_path):
     result, _ = _run_coverage_harness(tmp_path, listed=False)
     assert "ALERT severity=critical" in result.stdout, result.stdout
     assert "MISSING from newest config snapshot" in result.stdout, result.stdout
+
+
+# --- one pass on request (`poindexter backup run`) ----------------------------
+
+_FAKE_PSQL = """#!/usr/bin/env bash
+sql="${@: -1}"
+case "$sql" in
+  *offsite_backup_enabled*) echo "$FAKE_ENABLED" ;;
+  *offsite_backup_repository*) echo "s3:example.test/repo" ;;
+  *offsite_backup_config_paths*) echo "$FAKE_CONFIG" ;;
+  *offsite_backup_verify_enabled*) echo false ;;
+  *offsite_backup_verify_config_enabled*) echo "$FAKE_VERIFY_CONFIG" ;;
+  *"INSERT INTO alert_events"*) echo ALERT >> "$FAKE_LOG" ;;
+esac
+"""
+_FAKE_RESTIC = """#!/usr/bin/env bash
+cat > /dev/null
+exit "$FAKE_RESTIC_RC"
+"""
+
+
+def _run_once(
+    tmp_path: Path, *, restic_rc: int = 0, enabled: str = "true", verify_config: str = "false",
+) -> subprocess.CompletedProcess:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {
+        "psql": _FAKE_PSQL, "restic": _FAKE_RESTIC, "pg_dump": "#!/usr/bin/env bash\necho dump\n",
+    }.items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    config = tmp_path / "config"
+    config.mkdir()
+    return subprocess.run(
+        [_BASH, _RUN_SH.as_posix(), "--once"],
+        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "BACKUP_DIR": tmp_path.as_posix(), "PGPASSWORD": "x", "RESTIC_PASSWORD": "x",
+            "BACKUP_EXTRA_PG_TARGETS": "", "FAKE_LOG": (tmp_path / "log").as_posix(),
+            "FAKE_RESTIC_RC": str(restic_rc), "FAKE_ENABLED": enabled,
+            "FAKE_CONFIG": config.as_posix(), "FAKE_VERIFY_CONFIG": verify_config,
+        },
+    )
+
+
+def test_once_exits_clean_after_a_full_pass(tmp_path):
+    result = _run_once(tmp_path)
+    assert result.returncode == 0, _combined(result)
+    assert "service starting" not in _combined(result)
+
+
+def test_once_fails_when_the_database_saved_but_a_later_check_alerted(tmp_path):
+    """The tick returns 0 here, so its own exit code says nothing."""
+    result = _run_once(tmp_path, verify_config="true")
+    assert "offsite backup OK (poindexter_brain)" in _combined(result)
+    assert (tmp_path / "log").read_text().count("ALERT") >= 1
+    assert result.returncode == 1
+
+
+def test_once_fails_when_the_database_backup_failed(tmp_path):
+    result = _run_once(tmp_path, restic_rc=1)
+    assert result.returncode == 1, _combined(result)
+    assert "offsite backup FAILED" in _combined(result)
+
+
+def test_once_fails_when_the_backup_is_switched_off(tmp_path):
+    result = _run_once(tmp_path, enabled="false")
+    assert result.returncode == 1
+    assert "disabled" in _combined(result)

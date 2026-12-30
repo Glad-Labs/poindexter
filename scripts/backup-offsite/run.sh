@@ -65,6 +65,10 @@ log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 # suppress the config tier or the coverage check.
 BACKUP_ANY_OK=false
 
+# Alerts raised so far in this process. `--once` fails on any, because a tick
+# carries on past a failed part and returns 0.
+ALERTS_RAISED=0
+
 # --- app_settings reads (copy of scripts/backup/run.sh::read_setting) -------
 read_setting() {
     local key="$1" default="$2" val
@@ -127,6 +131,7 @@ emit_heartbeat() {
 # Failure → alert_events (copy of scripts/backup/run.sh::emit_alert, retargeted).
 emit_alert() {
     local severity="$1" summary="$2" description="$3"
+    ALERTS_RAISED=$((ALERTS_RAISED + 1))
     PGPASSWORD="${PGPASSWORD}" psql -h "${PG_HOST}" -p "${PG_PORT}" \
         -U "${PG_USER}" -d "${PG_DATABASE}" -v ON_ERROR_STOP=1 -tAc \
         "INSERT INTO alert_events (
@@ -741,6 +746,16 @@ tick() {
 # the service loop.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
+fi
+
+# One tick, then exit: `poindexter backup run` calls this in the running
+# container. Fails when nothing was written or any part raised an alert.
+if [[ "${1:-}" == "--once" ]]; then
+    tick || exit 1
+    if [[ "${BACKUP_ANY_OK}" == "true" && "${ALERTS_RAISED}" -eq 0 ]]; then
+        exit 0
+    fi
+    exit 1
 fi
 
 log "offsite backup service starting (dir=${BACKUP_DIR})"

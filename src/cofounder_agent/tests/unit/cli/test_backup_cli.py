@@ -180,13 +180,7 @@ def _sample_streaming_cmd():
         restic_host="poindexter",
         source_tier="daily",
         stdin_filename="poindexter_brain.dump",
-        env={
-            "AWS_ACCESS_KEY_ID": "akid",
-            "AWS_SECRET_ACCESS_KEY": "sak",
-            "AWS_DEFAULT_REGION": "us-east-005",
-            "RESTIC_PASSWORD": "rpw",
-            "PGPASSWORD": "pgpw",
-        },
+        env_names=["AWS_SECRET_ACCESS_KEY", "RESTIC_PASSWORD", "PGPASSWORD"],
     )
 
 
@@ -230,17 +224,77 @@ def test_streaming_backup_cmd_streams_uncompressed_dump_with_pipefail():
     assert "--tag poindexter --tag daily" in pipeline
 
 
-def test_streaming_backup_cmd_passes_secrets_only_via_env_not_shell():
+def test_streaming_backup_cmd_names_secrets_without_their_values():
+    """`docker run -e NAME` reads the value from docker's own environment."""
     cmd = _sample_streaming_cmd()
-    pipeline = cmd[-1]
-    # Secrets must never be interpolated into the shell string (they would leak
-    # via `ps` inside the container); they ride in through `-e KEY=VALUE`.
-    for secret in ("rpw", "sak", "pgpw"):
-        assert secret not in pipeline
-    joined = " ".join(cmd)
-    assert "-e RESTIC_PASSWORD=rpw" in joined
-    assert "-e PGPASSWORD=pgpw" in joined
-    assert "-e AWS_SECRET_ACCESS_KEY=sak" in joined
+    for name in ("RESTIC_PASSWORD", "PGPASSWORD", "AWS_SECRET_ACCESS_KEY"):
+        assert cmd[cmd.index(name) - 1] == "-e"
+
+
+def test_run_restic_keeps_credentials_off_the_command_line(monkeypatch):
+    """A value in the command shows in `ps` and in a timeout's traceback."""
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen.update(cmd=cmd, env=kwargs["env"])
+        return _FakeProc()
+
+    monkeypatch.setattr(bk.subprocess, "run", fake_run)
+    bk._run_restic("img", "s3:repo", ["snapshots"], env={"RESTIC_PASSWORD": "rpw"})
+
+    assert seen["cmd"] == ["docker", "run", "--rm", "-e", "RESTIC_PASSWORD", "img", "-r", "s3:repo", "snapshots"]
+    assert seen["env"]["RESTIC_PASSWORD"] == "rpw"
+    assert "PATH" in seen["env"], "docker still needs the caller's environment"
+
+
+@pytest.mark.parametrize(
+    ("env", "stored", "expected"),
+    [
+        ({"POINDEXTER_BACKUP_DIR": "/a", "POINDEXTER_BACKUP_ROOT": "/b"}, "/c", "/a"),
+        ({"POINDEXTER_BACKUP_ROOT": "/b"}, "/c", "/b/auto"),
+        ({}, "/c", "/c/auto"),
+        ({}, "", "/home/op/.poindexter/backups/auto"),
+    ],
+)
+def test_host_backup_dir_follows_the_compose_order(monkeypatch, env, stored, expected):
+    from poindexter.brain import bootstrap
+
+    for name in ("POINDEXTER_BACKUP_DIR", "POINDEXTER_BACKUP_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(bootstrap, "get_bootstrap_value", lambda key, default="": stored)
+    monkeypatch.setattr(bk.Path, "home", lambda: bk.Path("/home/op"))
+
+    assert bk._host_backup_dir() == expected
+
+
+@pytest.mark.parametrize(
+    ("grep_rc", "run_rc", "exit_code", "says"),
+    [
+        (0, 0, 0, "Backup complete"),
+        (0, 1, 1, "did not fully succeed"),
+        (1, 0, 1, "older backup image"),
+        (125, 0, 1, "is not running"),
+    ],
+    ids=["ok", "a-part-failed", "old-image", "container-down"],
+)
+def test_backup_run_makes_one_pass_in_the_container(monkeypatch, grep_rc, run_rc, exit_code, says):
+    from click.testing import CliRunner
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return _FakeProc(returncode=grep_rc if "grep" in cmd else run_rc)
+
+    monkeypatch.setattr(bk.subprocess, "run", fake_run)
+    result = CliRunner().invoke(bk.backup_run)
+
+    assert result.exit_code == exit_code, result.output
+    assert says in result.output
+    one_pass = ["docker", "exec", "poindexter-backup-offsite", "/app/run-offsite.sh", "--once"]
+    assert (one_pass in calls) is (grep_rc == 0)
 
 
 class _FakeProc:

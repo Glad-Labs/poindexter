@@ -71,7 +71,7 @@ Off-machine (Tier 2) backup — wizard, status, run, verify, snapshots.
 
 | Command | What it does | Options |
 | --- | --- | --- |
-| `poindexter backup run` | Trigger an offsite backup now (manual; the in-stack runner does this on cron). |  |
+| `poindexter backup run` | Run one offsite backup now, the same pass the scheduled runner makes. |  |
 | `poindexter backup setup` | Interactive wizard: configure restic against an S3-compatible bucket. |  |
 | `poindexter backup snapshots` | List remote snapshots. |  |
 | `poindexter backup status` | Show repo + last backup/verify ages (reads the audit_log heartbeat). |  |
