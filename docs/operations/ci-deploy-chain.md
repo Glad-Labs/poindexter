@@ -257,6 +257,7 @@ then restarts or rebuilds what changed. A normal merge needs nothing from you.
 | Compose settings                                    | Changed services recreated                                                           |
 | Grafana dashboards                                  | Picked up by Grafana                                                                 |
 | Grafana alert rules                                 | Grafana told to reload them                                                          |
+| Prometheus config or static alert rules             | Prometheus told to reload them                                                       |
 | Phone connector (`poindexter-mcp-http`)             | Unit restarted when `mcp-server/` changes                                            |
 | GPU scraper, recovery agent                         | Unit restarted when one of its files changes                                         |
 | Host `poindexter` command                           | Runs the clone's code on every call. Dependencies follow the lockfile                |

@@ -186,6 +186,8 @@
 #      infrastructure/grafana/provisioning/alerting, POST Grafana's provisioning
 #      reload from inside its container (its own admin login; a service
 #      account cannot hold provisioning:reload on OSS). Fail-soft.
+#   7c. Prometheus reload: the same for a file under infrastructure/prometheus
+#      (scrape config and the static alert rules). Fail-soft.
 #   8. claude.ai-connector sync: poindexter-mcp-http.service is host systemd,
 #      not compose — it runs mcp-server/http_server.py out of THIS clone
 #      (unit template: infrastructure/systemd/poindexter-mcp-http.service).
@@ -273,6 +275,9 @@ RESTART_CONTAINERS=(${SYNC_RESTART_CONTAINERS:-poindexter-worker poindexter-pipe
 # container that serves it.
 GRAFANA_ALERTING_DIR="infrastructure/grafana/provisioning/alerting"
 GRAFANA_CONTAINER="${SYNC_GRAFANA_CONTAINER:-poindexter-grafana}"
+# Step 7c: the same pair for Prometheus.
+PROMETHEUS_DIR="infrastructure/prometheus"
+PROMETHEUS_CONTAINER="${SYNC_PROMETHEUS_CONTAINER:-poindexter-prometheus}"
 SKEW_MARGIN_SEC=5
 # Pause between the two compose-apply attempts (step 6). Long enough for a
 # just-recreated dependency to pass its healthcheck — the shortest interval in
@@ -1448,6 +1453,28 @@ if ! git -C "$DEPLOY_DIR" diff --quiet "$last_deployed" "$head_sha" -- "$GRAFANA
   fi
 fi
 
+# ---- Prometheus reload (step 7c) -------------------------------------------
+# Prometheus reads its config and rule files only at start or on POST /-/reload.
+# The worker's render_prometheus_rules job reloads when the rules IT renders
+# change, so an edit to the static files reached this clone and waited for that
+# or a restart. On 2026-12-30 the pass that retired the GlitchTip worker left the
+# old rule loaded, watching for a container that was gone. Prometheus keeps its
+# running config when the new one is invalid, and answers with an error. Same
+# fail-soft contract as 7b.
+prometheus_reload_note=""
+if ! git -C "$DEPLOY_DIR" diff --quiet "$last_deployed" "$head_sha" -- "$PROMETHEUS_DIR" 2>/dev/null; then
+  if docker container inspect "$PROMETHEUS_CONTAINER" >/dev/null 2>&1; then
+    if docker exec "$PROMETHEUS_CONTAINER" wget -q -O /dev/null --post-data= http://localhost:9090/-/reload >>"$LOG_FILE" 2>&1; then
+      log "Prometheus config or rules changed; reloaded them in '$PROMETHEUS_CONTAINER'."
+    else
+      prometheus_reload_note="prometheus reload failed"
+      log "Prometheus config or rules changed but the reload failed; it keeps the old ones until it restarts or reloads." WARN
+    fi
+  else
+    log "Prometheus config or rules changed; '$PROMETHEUS_CONTAINER' is not present, nothing to reload."
+  fi
+fi
+
 # ---- stranded-container sweep (safety net) --------------------------------
 # A container in `created` state has NEVER been started — that state is only
 # ever an interrupted recreate, never an operator's intent. A deliberately
@@ -1655,6 +1682,7 @@ if [ "$build_failed" = "0" ] && [ "$apply_failed" = "0" ] && [ "$held_failed" = 
   # fault stays invisible.
   [ -n "$stranded_started" ] && detail="${detail:+$detail; }recovered stranded: $stranded_started"
   [ -n "$grafana_reload_note" ] && detail="${detail:+$detail; }$grafana_reload_note"
+  [ -n "$prometheus_reload_note" ] && detail="${detail:+$detail; }$prometheus_reload_note"
     [ -n "$gate_result" ] && detail="${detail:+$detail; }health gate: $gate_result"
     [ -n "$gate_skipped" ] && detail="${detail:+$detail; }not rebuilt (rolled back at this sha): $gate_skipped"
   log "Pipeline now running $short_head. ${detail}"
