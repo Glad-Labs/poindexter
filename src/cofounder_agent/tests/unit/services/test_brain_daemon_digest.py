@@ -106,7 +106,8 @@ class TestDailyDigestPostCounts:
             "failed_24h": 0,
             "published_24h": 1,
             "views_today": 100,
-            "month_spend": 0.0,
+            "month_api_spend": 5.97,
+            "month_electricity": 10.74,
         }
         pool = _digest_pool(stats_row)
 
@@ -190,7 +191,8 @@ class TestDailyDigestPostCounts:
             "failed_24h": 0,
             "published_24h": 1,
             "views_today": 10,
-            "month_spend": 0.0,
+            "month_api_spend": 5.97,
+            "month_electricity": 10.74,
         }
         send_telegram = AsyncMock()
         send_discord = AsyncMock()
@@ -291,7 +293,8 @@ class TestDailyDigestViewsToday:
             "failed_24h": 0,
             "published_24h": 1,
             "views_today": 31,
-            "month_spend": 0.0,
+            "month_api_spend": 5.97,
+            "month_electricity": 10.74,
         }
         pool = _digest_pool(stats_row)
 
@@ -362,7 +365,8 @@ _STATS_ROW = {
     "failed_24h": 0,
     "published_24h": 1,
     "views_today": 100,
-    "month_spend": 0.0,
+    "month_api_spend": 5.97,
+    "month_electricity": 10.74,
 }
 
 
@@ -583,3 +587,31 @@ class TestDailyDigestEdgeCases:
         assert executed_arg.startswith("2026-04-27T13:30"), (
             f"expected frozen ISO timestamp; got: {executed_arg!r}"
         )
+
+    async def test_spend_keeps_ai_services_and_electricity_apart(self, monkeypatch):
+        """One "Spend" figure added the electricity estimate to the API bill.
+        The brain can't import the ledger, so its two filters are pinned to
+        the ledger's here."""
+        from poindexter.services.cost_ledger import (
+            API_AXIS_PREDICATE,
+            ELECTRICITY_AXIS_PREDICATE,
+        )
+
+        _patch_now(monkeypatch, hour=13)
+        send_telegram = AsyncMock()
+        monkeypatch.setattr(bd, "send_telegram", send_telegram)
+        monkeypatch.setattr(bd, "send_discord", AsyncMock())
+        pool = MagicMock()
+        pool.fetchrow = AsyncMock(side_effect=[None, _STATS_ROW])
+        pool.fetchval = AsyncMock(return_value="24")
+        pool.execute = AsyncMock()
+
+        await bd.generate_daily_digest(pool)
+
+        message = send_telegram.call_args.args[0]
+        assert "$5.97 on AI services, $10.74 on electricity" in message
+        assert "1 new in the last 24h" in message
+        sql = pool.fetchrow.call_args_list[1].args[0]
+        api, electricity = sql.split("as month_api_spend")
+        assert API_AXIS_PREDICATE in api.rsplit("(SELECT", 1)[-1]
+        assert ELECTRICITY_AXIS_PREDICATE in electricity

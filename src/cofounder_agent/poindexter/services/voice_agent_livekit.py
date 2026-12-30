@@ -241,16 +241,20 @@ async def _spending_from_db() -> str:
     import asyncpg
 
     from poindexter.brain.bootstrap import resolve_database_url
+    from poindexter.services.cost_ledger import API_AXIS_PREDICATE
+
     dsn = resolve_database_url()
     conn = await asyncpg.connect(dsn, timeout=2.0)
     try:
         today = await conn.fetchval(
             "SELECT COALESCE(SUM(cost_usd), 0)::float "
-            "FROM cost_logs WHERE created_at >= date_trunc('day', NOW())",
+            f"FROM cost_logs WHERE {API_AXIS_PREDICATE} "
+            "AND created_at >= date_trunc('day', NOW())",  # nosec B608 - a module constant, no user input
         )
         month = await conn.fetchval(
             "SELECT COALESCE(SUM(cost_usd), 0)::float "
-            "FROM cost_logs WHERE created_at >= date_trunc('month', NOW())",
+            f"FROM cost_logs WHERE {API_AXIS_PREDICATE} "
+            "AND created_at >= date_trunc('month', NOW())",  # nosec B608 - a module constant, no user input
         )
     finally:
         await conn.close()

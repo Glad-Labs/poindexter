@@ -37,7 +37,7 @@ async def get_budget_status(
     site_config: Any = Depends(get_site_config_dependency),
 ) -> dict[str, Any]:
     """
-    Get budget status and alerts for Week 2 dashboard
+    Month-to-date API spend against the monthly cap
 
     **Parameters:**
     - monthly_budget: Monthly limit in USD. Omit to use the operator's real cap
@@ -46,10 +46,10 @@ async def get_budget_status(
 
     **Returns:**
     - Amount spent vs remaining
-    - Percent used with color coding
+    - Percent used
     - Daily burn rate
     - Projected final month cost
-    - Alerts (80%, 100% thresholds)
+    - Alerts (80%, 90% and 100% used, or a projection 10% over the cap)
 
     **Example:** Shows spent $12.50, remaining $137.50, 8.33% used, status: healthy
     """

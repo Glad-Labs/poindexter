@@ -53,7 +53,9 @@ def costs_budget(json_output: bool) -> None:
     click.echo(f"  days_remaining     {d.get('days_remaining', '?')}")
     alerts = d.get("alerts") or []
     if alerts:
-        click.secho(f"  alerts: {', '.join(alerts)}", fg="yellow")
+        click.echo("  alerts")
+        for alert in alerts:
+            click.secho(f"    {alert.get('level', '?')}: {alert.get('message', '?')}", fg="yellow")
 
 
 @costs_group.command("operational")

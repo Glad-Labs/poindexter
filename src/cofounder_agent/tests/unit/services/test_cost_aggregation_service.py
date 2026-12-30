@@ -5,12 +5,16 @@ The asyncpg pool is fully mocked; no real database access.
 """
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from poindexter.services import cost_ledger
-from poindexter.services.cost_aggregation_service import CostAggregationService
+from poindexter.services.cost_aggregation_service import (
+    CostAggregationService,
+    get_spend_totals,
+)
 from poindexter.services.cost_ledger import SpendBreakdown
 
 # ---------------------------------------------------------------------------
@@ -106,11 +110,9 @@ def _patch_month_api(
 @pytest.mark.unit
 class TestGetBudgetStatus:
     @pytest.mark.asyncio
-    async def test_no_db_returns_empty(self):
-        svc = _make_service()
-        result = await svc.get_budget_status(monthly_budget=100.0)
-        assert result["status"] == "healthy"
-        assert result["monthly_budget"] == 100.0
+    async def test_no_db_raises(self):
+        with pytest.raises(RuntimeError, match="no database pool"):
+            await _make_service().get_budget_status(monthly_budget=100.0)
 
     @pytest.mark.asyncio
     async def test_budget_reads_app_settings_cap_not_150(self, monkeypatch):
@@ -200,32 +202,36 @@ class TestGetBudgetStatus:
             assert field in result
 
     @pytest.mark.asyncio
-    async def test_ledger_error_returns_empty(self, monkeypatch):
-        # A ledger failure is swallowed into the advisory empty status (this is
-        # observability, never an enforcement path).
-        async def _boom(pool, *, window="day", strict=False, site_config=None):
-            raise RuntimeError("DB down")
+    async def test_an_unreadable_ledger_raises_instead_of_reading_as_no_spend(self):
+        # The real ledger over a failing database. This answered "healthy, $0".
+        db = _make_db()
+        db.pool.fetchval = AsyncMock(side_effect=RuntimeError("DB down"))
+        with pytest.raises(RuntimeError, match="DB down"):
+            await _make_service(db=db).get_budget_status(monthly_budget=150.0)
+        with pytest.raises(RuntimeError, match="DB down"):
+            await get_spend_totals(db.pool)
 
-        monkeypatch.setattr(cost_ledger, "get_spend", _boom)
-        svc = _make_service(db=_make_db())
-        result = await svc.get_budget_status(monthly_budget=150.0)
-        assert result["amount_spent"] == 0.0
-
-
-# ---------------------------------------------------------------------------
-# Empty helpers — structure validation
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestEmptyHelpers:
-
-    def test_empty_budget_status_structure(self):
-        svc = _make_service()
-        d = svc._get_empty_budget_status(200.0)
-        assert d["monthly_budget"] == 200.0
-        assert d["amount_spent"] == 0.0
-        assert d["status"] == "healthy"
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("now", "days_in_month", "days_remaining", "projected"),
+        [
+            (datetime(2026, 12, 30, 3, tzinfo=timezone.utc), 31, 1, 31.0),
+            (datetime(2027, 2, 27, 3, tzinfo=timezone.utc), 28, 1, 28.0),
+        ],
+    )
+    async def test_the_month_has_its_real_length(
+        self, monkeypatch, now, days_in_month, days_remaining, projected
+    ):
+        # Every month counted as 30 days: on 30 December none were left.
+        _patch_month_api(monkeypatch, float(now.day))
+        monkeypatch.setattr(
+            "poindexter.services.cost_aggregation_service.datetime",
+            MagicMock(now=MagicMock(return_value=now)),
+        )
+        result = await _make_service(db=_make_db()).get_budget_status(monthly_budget=150.0)
+        assert result["days_in_month"] == days_in_month
+        assert result["days_remaining"] == days_remaining
+        assert result["projected_final_cost"] == projected
 
 
 # ---------------------------------------------------------------------------

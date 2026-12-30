@@ -2491,17 +2491,22 @@ async def generate_daily_digest(pool):
                     AND published_at > NOW() - INTERVAL '{_digest_h} hours') as published_24h,
                 (SELECT COUNT(*) FROM page_views_human WHERE created_at >= date_trunc('day', NOW())) as views_today,
                 (SELECT COALESCE(SUM(cost_usd), 0) FROM cost_logs
-                    WHERE created_at >= date_trunc('month', NOW())) as month_spend
+                    WHERE COALESCE(cost_type, 'inference') NOT LIKE 'electricity%'
+                    AND created_at >= date_trunc('month', NOW())) as month_api_spend,
+                (SELECT COALESCE(SUM(cost_usd), 0) FROM cost_logs
+                    WHERE cost_type LIKE 'electricity%'
+                    AND created_at >= date_trunc('month', NOW())) as month_electricity
         """)  # nosec B608 - _digest_h is int-cast via _setting_int() (ValueError falls back to a hardcoded default), never raw text
         if not stats:
             return
 
         msg = (
             f"📊 Operator Digest ({now.strftime('%b %d')})\n"
-            f"Posts: {stats['total_posts']} published, {stats['published_24h']} new today\n"
-            f"Pipeline: {stats['pending']} pending, {stats['approval_queue']} awaiting approval, {stats['failed_24h']} failed\n"
+            f"Posts: {stats['total_posts']} published, {stats['published_24h']} new in the last {_digest_h}h\n"
+            f"Pipeline: {stats['pending']} pending, {stats['approval_queue']} awaiting approval, {stats['failed_24h']} failed in the last {_digest_h}h\n"
             f"Traffic: {stats['views_today']} views today\n"
-            f"Spend: ${float(stats['month_spend']):.2f} MTD"
+            f"This month: ${float(stats['month_api_spend']):.2f} on AI services, "
+            f"${float(stats['month_electricity']):.2f} on electricity"
         )
         await send_telegram(msg, pool=pool)
         await send_discord(msg, pool=pool)  # #lab-logs channel
