@@ -19,7 +19,7 @@ Deliberate design choices:
   lightweight cousin.
 * **Typed errors, not string matching.** :class:`SeedURLError` carries
   a ``reason`` field (``network``, ``http_error``, ``login_wall``,
-  ``too_large``, ``no_title``, ``invalid_url``) so the route can map
+  ``blocked``, ``too_large``, ``no_title``, ``invalid_url``) so the route can map
   each to the right HTTP status and the tests can assert structurally.
 * **Config reads via site_config.** Timeout / UA / max_bytes are all
   app_settings keys (seeded by migration 0074) per the project's
@@ -51,6 +51,7 @@ from urllib.parse import urlparse
 import httpx
 
 from poindexter.services.site_config import SiteConfig
+from poindexter.services.url_scraper import SSRFBlockedError, URLScrapeError, _safe_get
 
 logger = logging.getLogger(__name__)
 
@@ -298,7 +299,8 @@ class SeedURLFetcher:
 
         Raises:
             SeedURLError: On any failure. ``reason`` identifies the class of
-                failure — one of ``invalid_url``, ``network``, ``http_error``,
+                failure — one of ``invalid_url``, ``blocked`` (the URL, or a
+                redirect from it, is an internal address), ``network``, ``http_error``,
                 ``login_wall``, ``too_large``, ``no_title``.
         """
         _validate_url(url)
@@ -317,13 +319,17 @@ class SeedURLFetcher:
         if client is None:
             client = httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout, connect=min(timeout, 5.0)),
-                follow_redirects=True,
+                follow_redirects=False,  # _safe_get follows them, checking each address
                 headers=headers,
             )
 
         try:
             try:
-                resp = await client.get(url, headers=headers)
+                resp = await _safe_get(client, url, self._site_config, extra_headers=headers)
+            except SSRFBlockedError as exc:
+                raise SeedURLError(str(exc), reason="blocked") from exc
+            except URLScrapeError as exc:
+                raise SeedURLError(f"Could not fetch {url}: {exc}", reason="network") from exc
             except httpx.TimeoutException as exc:
                 raise SeedURLError(
                     f"Fetch timed out after {timeout:.1f}s: {url}",

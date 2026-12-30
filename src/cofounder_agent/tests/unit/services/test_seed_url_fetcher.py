@@ -54,6 +54,17 @@ def _html(title: str = "", meta_desc: str = "", body: str = "") -> str:
 </html>"""
 
 
+@pytest.fixture(autouse=True)
+def _dns(monkeypatch):
+    """Names under ``.internal`` are on the LAN, every other one is public."""
+    from poindexter.services import url_scraper
+
+    monkeypatch.setattr(
+        url_scraper, "_resolve_hostname",
+        lambda host, port: ["10.0.0.5"] if host.endswith(".internal") else ["93.184.216.34"],
+    )
+
+
 def _mock_client(handler) -> httpx.AsyncClient:
     """Build an httpx.AsyncClient backed by a MockTransport."""
     transport = httpx.MockTransport(handler)
@@ -431,3 +442,51 @@ class TestAppContainerWiring:
         assert fetcher._get_timeout_seconds() == 3.0
         assert fetcher._get_user_agent() == "MyBot/9.9"
         assert fetcher._get_max_bytes() == 4096
+
+
+class TestInternalAddresses:
+    """The page ends up in the task's research, so an internal one must not be read."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("url", [
+        "http://127.0.0.1:9091/metrics",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://wiki.internal/",
+    ])
+    async def test_an_internal_url_is_never_requested(self, url):
+        asked = []
+
+        def handler(request):
+            asked.append(str(request.url))
+            return httpx.Response(200, text=_html(title="secret"))
+
+        async with _mock_client(handler) as client:
+            with pytest.raises(SeedURLError) as exc:
+                await _fetcher.fetch_seed_url(url, client=client)
+        assert exc.value.reason == "blocked"
+        assert asked == []
+
+    @pytest.mark.asyncio
+    async def test_a_public_page_cannot_redirect_to_one(self):
+        asked = []
+
+        def handler(request):
+            asked.append(request.url.host)
+            return httpx.Response(302, headers={"location": "http://127.0.0.1:9091/"})
+
+        async with _mock_client(handler) as client:
+            with pytest.raises(SeedURLError) as exc:
+                await _fetcher.fetch_seed_url("https://example.com/post", client=client)
+        assert exc.value.reason == "blocked"
+        assert asked == ["example.com"]
+
+    @pytest.mark.asyncio
+    async def test_an_ordinary_redirect_is_followed(self):
+        def handler(request):
+            if request.url.path == "/old":
+                return httpx.Response(301, headers={"location": "/new"})
+            return httpx.Response(200, text=_html(title="Moved post", meta_desc="An excerpt."))
+
+        async with _mock_client(handler) as client:
+            result = await _fetcher.fetch_seed_url("https://example.com/old", client=client)
+        assert result.title == "Moved post"

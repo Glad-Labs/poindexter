@@ -88,6 +88,22 @@ Both `_fetch` (used by the generic + arXiv paths) and `_scrape_github`
 (used for the api.github.com calls) construct their `httpx.AsyncClient`
 with `follow_redirects=False` and route through `_safe_get`.
 
+## Which fetchers use it
+
+Anything that reads a page somebody else can choose and keeps its **text** goes
+through `_safe_get`:
+
+| Fetcher                                                   | Whose URL                          |
+| --------------------------------------------------------- | ---------------------------------- |
+| `services/url_scraper.py` (`POST /api/topics/from-url`)   | the caller's                       |
+| `services/seed_url_fetcher.py` (`seed_url` on a new task) | the caller's (since 2026-12-30)    |
+| `services/web_research.py`                                | search results, pages found in one |
+| `services/news_short_format.py`                           | the news story's                   |
+
+A new fetcher of that kind must use it too. The link checkers
+(`citation_verifier`, `url_validator`, the published-link jobs) follow redirects
+without it. They keep only whether a link answered, never what it said.
+
 ## Operator override
 
 `app_settings.url_scraper_allow_internal_ips` (default `false`).
@@ -157,7 +173,7 @@ All tests use `unittest.mock.patch` on `socket.getaddrinfo` and
 ## Operational notes
 
 - `SSRFBlockedError` subclasses `URLScrapeError`, so existing callers
-  (`routes/topics_routes.py:71-73`) catch it via the existing `except
+  (`routes/topics_routes.py`) catch it via the existing `except
 URLScrapeError` branch and surface a 400 with the explanatory
   message. No route-handler change required.
 - The error message includes the override-flag instruction so an
