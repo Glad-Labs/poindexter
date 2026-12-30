@@ -6,5 +6,7 @@
 Type "poindexter qa-gates list"
 Sleep 400ms
 Enter
-Wait+Screen@45s /REVIEWER/
+Wait@45s /^\$ *$/
+ScrollUp 60
+Wait+Screen@5s /REVIEWER/
 Sleep 2500ms

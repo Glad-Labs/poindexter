@@ -17,6 +17,8 @@ Enter
 Wait+Screen@45s /Logs:/
 Sleep 4s
 
+Type "clear"
+Enter
 Type "poindexter logs --service brain-daemon --limit 8 --since 2h"
 Sleep 400ms
 Enter

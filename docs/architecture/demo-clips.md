@@ -32,7 +32,10 @@ poindexter media demos …      list / bake
 A bake composes `Output "<path>"` + rendered preamble + tape body, runs `vhs`,
 then ffprobes the result. Both the file and a non-zero duration must exist —
 VHS exits 0 on some parse-error paths, so the artefact is the evidence, not
-the exit code.
+the exit code. VHS records to `<slug>.baking.mp4`, and only a good recording
+replaces `<slug>.mp4`. Until 2026-12-30 it recorded straight onto the clip, so a
+failed re-bake found last week's file and passed: three clips stood still for
+nine weeks while every run reported "15/15 baked".
 
 ## Three decisions worth not re-litigating
 
@@ -75,7 +78,8 @@ Sleep 2500ms
 ```
 
 `description` is what the video director reads when choosing a shot, so say
-what the clip **shows a viewer**, not what the command does.
+what the clip **shows a viewer**, not what the command does. It can run over
+several lines if each one is indented under the field, as above.
 
 ### Compose for video, not for docs
 
@@ -92,6 +96,20 @@ Choose the token carefully:
   wraps _mid-word_. `publishers list` renders its rightmost header as `FAI` /
   `L` across a line break, so `/FAIL/` can never match even though the word is
   visibly on screen. Match `/PLATFORM/`, not `/FAIL/`.
+- **`Wait+Screen` sees one screenful, prompt and typed command included.** A
+  token the prompt or an earlier command already shows matches at once and checks
+  nothing. A first line that scrolls away never matches at all: `doctor` grew past
+  the screen and its health score scrolled off the top. For output that can grow,
+  wait for the prompt to come back, then scroll up to the header:
+
+  ```
+  Wait@45s /^\$ *$/
+  ScrollUp 60
+  Wait+Screen@5s /Health score/
+  ```
+
+- **Pick a command that always has rows.** An empty queue prints `(no tasks)`,
+  which is not footage and fails the bake.
 - **Prefer a header over install-specific data.** `/youtube/` matches on this
   install and nowhere else.
 
@@ -100,8 +118,8 @@ Choose the token carefully:
 Font size drives terminal columns (`COLUMNS_AT_FONT_SIZE` in
 `services/demo_clips.py`): ~88 columns at size 34, ~115 at 26, ~136 at 22. A
 table wider than the terminal wraps and looks broken. Set `# font_size` on
-wide-table tapes — most need 26; `taps list` needs 22, because its name column
-is variable-width and the longest row runs past 115.
+wide-table tapes — most need 26; `taps list` and `retention list` need 22,
+because their columns widen to the longest value and the rows run past 115.
 
 Going smaller trades legibility for width, so a table that still wraps at 22
 is a sign the command is a poor fit for video rather than a font problem.
@@ -241,7 +259,7 @@ bash scripts/demo-clips/bake-clips.sh
 ```
 
 Scheduled by `infrastructure/systemd/poindexter-demo-bake.{service,timer}`
-(Sunday 04:30, `Persistent=true`). For a manual one-off, the profile-gated
+(Sunday 11:00, `Persistent=true`). For a manual one-off, the profile-gated
 compose service does the same thing:
 
 ```bash

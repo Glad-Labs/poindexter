@@ -13,11 +13,13 @@ from pathlib import Path
 
 import pytest
 
+from poindexter.services import demo_clips
 from poindexter.services.demo_clips import (
     DemoTape,
     DemoTapeError,
     assert_commands_exist,
     assert_read_only,
+    bake_tape,
     compose_tape,
     load_tapes,
     parse_tape,
@@ -76,6 +78,16 @@ def test_parse_tape_font_size_override(tmp_path: Path) -> None:
 def test_parse_tape_rejects_non_integer_font_size(tmp_path: Path) -> None:
     with pytest.raises(DemoTapeError, match="not an integer"):
         parse_tape(_write(tmp_path, "x.tape", "# font_size: big\n" + VALID))
+
+
+def test_parse_tape_joins_an_indented_description(tmp_path: Path) -> None:
+    """The director reads the description; it got only the first line of one."""
+    path = _write(
+        tmp_path, "t.tape",
+        "# title: T\n# description: First half,\n#   second half.\n#\n"
+        "# A note to the next editor.\n#   indented note\n\nType \"poindexter doctor\"\n",
+    )
+    assert parse_tape(path).description == "First half, second half."
 
 
 def test_header_parsing_stops_at_first_command(tmp_path: Path) -> None:
@@ -255,6 +267,71 @@ def test_compose_injects_quoted_output_first() -> None:
 
 
 # ---------------------------------------------------------------------------
+# bake_tape
+# ---------------------------------------------------------------------------
+
+
+class _FakeVhs:
+    """Stands in for the ``vhs`` process: writes ``video`` or nothing."""
+
+    def __init__(self, video: bytes | None, output: str) -> None:
+        self.video, self.output = video, output
+
+    async def __call__(self, _binary: str, script: str, **_kw) -> _FakeVhs:
+        target = re.search(r'Output "([^"]+)"', Path(script).read_text(encoding="utf-8"))
+        assert target
+        self.target = Path(target.group(1))
+        return self
+
+    async def communicate(self) -> tuple[bytes, None]:
+        if self.video is not None:
+            self.target.write_bytes(self.video)
+        return self.output.encode(), None
+
+
+@pytest.fixture
+def bake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    async def _bake(video: bytes | None, *, output: str = "", duration: float = 5.0):
+        async def _probe(_path: str) -> float:
+            return duration
+
+        monkeypatch.setattr(demo_clips.shutil, "which", lambda _b: "/usr/bin/vhs")
+        monkeypatch.setattr(
+            demo_clips.asyncio, "create_subprocess_exec", _FakeVhs(video, output),
+        )
+        monkeypatch.setattr(demo_clips, "probe_duration_s", _probe)
+        return await bake_tape(_tape('Type "poindexter doctor"'), out_dir=tmp_path)
+
+    return _bake
+
+
+async def test_good_bake_replaces_the_clip(bake, tmp_path: Path) -> None:
+    (tmp_path / "t.mp4").write_bytes(b"last week")
+    result = await bake(b"this week")
+    assert result.success and result.duration_s == 5.0
+    assert (tmp_path / "t.mp4").read_bytes() == b"this week"
+    assert [p.name for p in tmp_path.glob("*.mp4")] == ["t.mp4"]
+
+
+@pytest.mark.parametrize(("video", "duration"), [(None, 5.0), (b"empty", 0.0)])
+async def test_failed_bake_is_not_hidden_by_last_weeks_clip(
+    bake, tmp_path: Path, video: bytes | None, duration: float,
+) -> None:
+    """Three clips stood still for nine weeks behind "15/15 baked"."""
+    (tmp_path / "t.mp4").write_bytes(b"last week")
+    result = await bake(video, duration=duration, output="recording failed")
+    assert not result.success
+    assert (tmp_path / "t.mp4").read_bytes() == b"last week"
+    assert [p.name for p in tmp_path.glob("*.mp4")] == ["t.mp4"]
+
+
+async def test_wait_timeout_says_so(bake) -> None:
+    result = await bake(None, output="a   b\nlast  row\n$   \nrecording failed\n")
+    assert "Wait in the tape timed out" in result.error
+    assert "last row" in result.error
+
+
+# ---------------------------------------------------------------------------
 # The shipped catalog
 # ---------------------------------------------------------------------------
 
@@ -281,6 +358,34 @@ def test_every_tape_waits_for_output() -> None:
     for tape in nonempty(load_tapes(), "load_tapes()"):
 
         assert "Wait" in tape.body, f"{tape.slug} has no Wait directive"
+
+
+_SCREEN_WAIT_RE = re.compile(r"^Wait\+Screen(?:@\S+)? /(.+)/$")
+
+
+def test_screen_waits_cannot_match_before_the_command_prints() -> None:
+    """``Wait+Screen`` reads the whole screen, typed command and prompt too.
+
+    ``/\\$/`` matched the prompt and ``/Logs:/`` matched the command before it,
+    so neither could fail when its own command broke.
+    """
+    tapes = load_tapes()
+    checked = set()
+    for tape in nonempty(tapes, "load_tapes()"):
+        earlier: list[str] = []
+        typed = ""
+        for line in tape.body.splitlines():
+            if m := re.match(r'^Type "(.*)"$', line):
+                typed = m.group(1)
+                if typed == "clear":
+                    earlier = []
+            elif m := _SCREEN_WAIT_RE.match(line):
+                pattern = m.group(1)
+                assert not re.search(pattern, f"$ {typed}"), f"{tape.slug}: /{pattern}/"
+                assert pattern not in earlier, f"{tape.slug}: /{pattern}/ already on screen"
+                earlier.append(pattern)
+                checked.add(tape.slug)
+    assert checked == {t.slug for t in tapes}
 
 
 def test_preamble_is_not_loaded_as_a_tape() -> None:

@@ -5,5 +5,7 @@
 Type "poindexter doctor"
 Sleep 400ms
 Enter
-Wait+Screen@45s /Health score/
+Wait@45s /^\$ *$/
+ScrollUp 60
+Wait+Screen@5s /Health score/
 Sleep 2500ms

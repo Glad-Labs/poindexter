@@ -20,14 +20,14 @@ from poindexter.services import declarative_config_service as dcs
 _SURFACE = "taps"
 
 _COLUMNS = [
-    ("name", "NAME", 18, None),
-    ("handler_name", "HANDLER", 22, None),
-    ("tap_type", "TAP TYPE", 12, None),
-    ("schedule", "SCHEDULE", 17, None),
-    ("enabled", "STATE", 9, lambda v: "enabled" if v else "disabled"),
-    ("last_run_at", "LAST", 12, fmt_age),
-    ("total_runs", "RUNS", 5, None),
-    ("total_records", "RECORDS", 8, None),
+    ("name", "NAME", 4, None),
+    ("handler_name", "HANDLER", 7, None),
+    ("tap_type", "TAP TYPE", 8, None),
+    ("schedule", "SCHEDULE", 8, None),
+    ("enabled", "STATE", 5, lambda v: "enabled" if v else "disabled"),
+    ("last_run_at", "LAST", 4, fmt_age),
+    ("total_runs", "RUNS", 4, None),
+    ("total_records", "RECORDS", 7, None),
 ]
 
 

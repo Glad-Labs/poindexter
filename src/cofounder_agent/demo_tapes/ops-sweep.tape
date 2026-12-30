@@ -9,7 +9,9 @@
 Type "poindexter doctor"
 Sleep 400ms
 Enter
-Wait+Screen@60s /Health score/
+Wait@60s /^\$ *$/
+ScrollUp 60
+Wait+Screen@5s /Health score/
 Sleep 4s
 
 Type "clear"
@@ -20,8 +22,10 @@ Enter
 Wait+Screen@45s /amount_remaining/
 Sleep 3s
 
+Type "clear"
+Enter
 Type "poindexter costs operational"
 Sleep 400ms
 Enter
-Wait+Screen@45s /\$/
+Wait+Screen@45s /uptime_seconds/
 Sleep 4s

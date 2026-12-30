@@ -65,22 +65,30 @@ Column = tuple[str, str, int, Callable[[Any], str] | None]
 def render_table(rows: list[dict[str, Any]], columns: list[Column], *, empty: str) -> None:
     """Print ``rows`` as an aligned, colored table using ``columns``.
 
+    A column's width is its minimum: a longer value widens the whole column,
+    so one long handler name cannot push the rest of its row out of line.
+
     Color per row: red if it carries a ``last_error``, green if ``enabled``,
     else yellow — the convention every data-plane group already used.
     """
     if not rows:
         click.echo(empty)
         return
-    header = " ".join(f"{head:<{width}}" for _, head, width, _ in columns)
-    click.echo(header)
+    texts = []
     for row in rows:
         cells = []
-        for key, _, width, fmt in columns:
+        for key, _, _, fmt in columns:
             value = row.get(key)
-            text = fmt(value) if fmt else ("" if value is None else str(value))
-            cells.append(f"{text:<{width}}")
+            cells.append(fmt(value) if fmt else ("" if value is None else str(value)))
+        texts.append(cells)
+    widths = [
+        max(width, *(len(cells[i]) for cells in texts))
+        for i, (_, _, width, _) in enumerate(columns)
+    ]
+    click.echo(" ".join(f"{head:<{w}}" for (_, head, _, _), w in zip(columns, widths, strict=True)))
+    for row, cells in zip(rows, texts, strict=True):
         color = "red" if row.get("last_error") else ("green" if row.get("enabled") else "yellow")
-        click.secho(" ".join(cells), fg=color)
+        click.secho(" ".join(f"{text:<{w}}" for text, w in zip(cells, widths, strict=True)), fg=color)
 
 
 def dump_row(row: dict[str, Any] | None, *, missing: str) -> bool:

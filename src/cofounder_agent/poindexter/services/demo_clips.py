@@ -55,6 +55,8 @@ PREAMBLE_NAME = "_preamble.tape"
 _META_RE = re.compile(
     r"^#\s*(title|description|category|slug|font_size)\s*:\s*(.+?)\s*$", re.I,
 )
+# An indented comment under a field carries that field on.
+_META_MORE_RE = re.compile(r"^#\s{2,}(\S.*)$")
 
 # Terminal columns available at a given font size, for the default 1920px
 # width and 60px padding. Measured, not derived: JetBrains Mono's advance
@@ -133,6 +135,7 @@ def parse_tape(path: Path) -> DemoTape:
     """
     text = path.read_text(encoding="utf-8")
     meta: dict[str, str] = {}
+    field = ""
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -140,7 +143,12 @@ def parse_tape(path: Path) -> DemoTape:
         if not stripped.startswith("#"):
             break
         if m := _META_RE.match(stripped):
-            meta[m.group(1).lower()] = m.group(2)
+            field = m.group(1).lower()
+            meta[field] = m.group(2)
+        elif field and (m := _META_MORE_RE.match(stripped)):
+            meta[field] += f" {m.group(1)}"
+        else:
+            field = ""
 
     slug = meta.get("slug") or path.stem
     missing = [k for k in ("title", "description") if not meta.get(k)]
@@ -449,6 +457,15 @@ def _diagnose_bake_failure(output: str, tail: list[str]) -> str:
             "`--security-opt seccomp=unconfined`. See "
             "docs/architecture/demo-clips.md."
         )
+    if "recording failed" in output:
+        # VHS prints the last screen and then only these two words. In practice
+        # it means a ``Wait`` ran out: the text was never printed, or it was
+        # printed and scrolled off (``Wait+Screen`` sees one screenful).
+        screen = [" ".join(line.split()) for line in output.splitlines() if line.strip()]
+        return (
+            "a Wait in the tape timed out: its text was not on screen. The last "
+            f"screen ended: {' | '.join(screen[-4:-1])}"
+        )
     if "executable file not found" in output or "not found" in output.lower():
         return f"vhs or a dependency is missing from PATH; vhs said: {' | '.join(tail)}"
     return f"no output file; vhs said: {' | '.join(tail)}"
@@ -468,17 +485,25 @@ async def bake_tape(
     A bake that produces no file, or a zero-duration file, is a failure: VHS
     exits 0 in some parse-error paths, so the artefact — not the exit code —
     is the evidence that it worked.
+
+    That evidence has to be THIS bake's file, so VHS records to a scratch name
+    and only a good recording replaces the clip. Recording straight onto
+    ``<slug>.mp4`` meant a failed re-bake found last week's file and reported
+    it as baked: three clips stood still from 2026-10-25 to 2026-12-30 while
+    every weekly run said "15/15 baked".
     """
     if shutil.which(vhs_binary) is None:
         return BakeResult(tape.slug, False, error=f"{vhs_binary!r} not on PATH")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     clip_path = out_dir / f"{tape.slug}.mp4"
+    scratch_path = out_dir / f"{tape.slug}.baking.mp4"
+    scratch_path.unlink(missing_ok=True)
     script_path = out_dir / f"{tape.slug}.composed.tape"
     script_path.write_text(
         compose_tape(
             tape,
-            str(clip_path),
+            str(scratch_path),
             render_preamble(site_config, package_root, font_size=tape.font_size),
         ),
         encoding="utf-8",
@@ -492,19 +517,22 @@ async def bake_tape(
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
     except asyncio.TimeoutError:
         proc.kill()
+        scratch_path.unlink(missing_ok=True)
         return BakeResult(tape.slug, False, error=f"vhs timed out after {timeout_s}s")
 
     output = (stdout or b"").decode(errors="replace")
     tail = output.strip().splitlines()[-4:]
-    if not clip_path.is_file():
+    if not scratch_path.is_file():
         return BakeResult(tape.slug, False, error=_diagnose_bake_failure(output, tail))
 
-    duration = await probe_duration_s(str(clip_path))
+    duration = await probe_duration_s(str(scratch_path))
     if duration <= 0:
+        scratch_path.unlink(missing_ok=True)
         return BakeResult(
-            tape.slug, False, clip_path=str(clip_path),
+            tape.slug, False,
             error=f"clip has zero duration; vhs said: {' | '.join(tail)}",
         )
 
+    scratch_path.replace(clip_path)
     logger.info("[DEMO_CLIP] baked %s -> %s (%.2fs)", tape.slug, clip_path, duration)
     return BakeResult(tape.slug, True, clip_path=str(clip_path), duration_s=duration)

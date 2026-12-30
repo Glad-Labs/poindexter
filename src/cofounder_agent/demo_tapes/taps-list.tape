@@ -6,5 +6,7 @@
 Type "poindexter taps list"
 Sleep 400ms
 Enter
-Wait+Screen@45s /HANDLER/
+Wait@45s /^\$ *$/
+ScrollUp 60
+Wait+Screen@5s /HANDLER/
 Sleep 2500ms
