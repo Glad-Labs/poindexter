@@ -135,9 +135,9 @@ churning titles to slip past the dedup key — gaming the dedup key would make
 the source's cadence a lie. If that lookup fails, the source **stands down**
 rather than risk duplicate proposals.
 
-## Not yet wired
+## The chart
 
-The fact block is chart-ready, but nothing emits a `[CHART:]` marker into a
-draft yet, so [`ChartProvider`](chart-rendering.md) still has no caller on this
-path. Wiring it needs marker plumbing in `content.plan_image_markers` and is
-deliberately left out rather than half-built.
+The writer can place the same measurements as a chart: `[CHART: llm-decode-vs-delivered]`.
+`services/chart_catalog.py` measures the models again when the image is drawn, with
+the same function this source uses. See
+[chart-rendering.md](chart-rendering.md#the-chart-marker-path).

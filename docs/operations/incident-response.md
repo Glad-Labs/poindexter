@@ -275,7 +275,7 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 poindexter retention list
 ```
 
-`audit_log` ships with its policy turned off, so it only grows. Turning it on deletes rows older than its limit (90 days) and they do not come back: `poindexter retention enable audit_log`. If a policy is on and its table still grows, see [`retention-backlog.md`](../architecture/retention-backlog).
+`audit_log` is usually the biggest. If its policy is off, the table only grows. Turning it on replaces rows older than its limit (90 days) with one summary per day, and the rows do not come back: `poindexter retention enable audit_log`. If a policy is on and its table still grows, see [`retention-backlog.md`](../architecture/retention-backlog).
 
 **Escalation.** Growth with every policy on and working means real data. Raise the threshold, `grafana.threshold.db_size_warning_gb`.
 

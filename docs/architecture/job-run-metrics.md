@@ -45,8 +45,8 @@ around the job invocation — the one universal metric every job has.
 
 `app_settings.scheduler_job_metrics_capture_enabled` (default `true`, mirrors
 `atom_runs_capture_enabled`) gates the write. `job_run` rows inherit
-`audit_log`'s existing `summarize_to_table` retention (90-day raw window), so
-no new retention policy is needed; the switch is the escape hatch if raw volume
+`audit_log`'s own retention policy (`summarize_to_table`, 90 days of raw rows), so
+no new one is needed. With that policy turned off, they stay until it is back on; the switch is the escape hatch if raw volume
 ever needs cutting (~1–3k rows/day across the current metrics-emitting jobs).
 
 ## Read path — reusable Grafana panel pattern

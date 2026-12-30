@@ -62,7 +62,7 @@ compare_, not a duplicate to suppress.
 
 `services/community_drafts.py::generate_reddit_draft` loads the published post
 (title + content) and its content-type labels, loads the target profile, renders
-the SKILL.md prompt, calls the local writer model for the post, and stores a
+the SKILL.md prompt, calls the writer model for the post, and stores a
 draft. Three things are computed **deterministically** rather than left to the
 LLM, which keeps them testable and predictable:
 
@@ -83,8 +83,9 @@ LLM, which keeps them testable and predictable:
   base URL never produces a broken link. The LLM is instructed to lead with a
   `Title:` line then the body, and never to write a URL.
 
-- **Model:** the local writer model (prose, so writer-grade — not the
-  structured-extraction model). Pin an override with `community_draft_model`.
+- **Model:** `pipeline_writer_model` (prose, so writer-grade — not the
+  structured-extraction model). If that is a paid model, so is this. Pin a
+  different one with `community_draft_model`.
 - **Prompt:** the SKILL.md pack `skills/community/reddit-value-post/SKILL.md`
   (key `community.reddit_value_post`), edited in-repo like every prompt.
 

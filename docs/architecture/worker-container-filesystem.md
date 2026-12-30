@@ -17,6 +17,7 @@ The `poindexter-worker`, `poindexter-prefect-worker` and `poindexter-pipeline-bo
 | `~/.poindexter/generated-images` | `/home/appuser/.poindexter/generated-images` | worker, prefect-worker | image-gen outputs before R2 upload.                          |
 | `~/.poindexter/generated-videos` | `/home/appuser/.poindexter/generated-videos` | worker, prefect-worker | Wan2 intermediate clips.                                     |
 | `~/.poindexter/demo-clips`       | `/home/appuser/.poindexter/demo-clips`       | worker, prefect-worker | VHS CLI footage for the `cli_demo` shot source.              |
+| `~/.poindexter/tts-voices/cast`  | `/home/appuser/.poindexter/cast-voices`      | worker, prefect-worker | Voice clips made for new cartoon characters.                 |
 | `~/.poindexter/backups`          | `/home/appuser/.poindexter/backups`          | worker                 | `DbBackupJob` pg_dumps (`POINDEXTER_BACKUP_ROOT` overrides). |
 | `~/.poindexter/singer-venv`      | `/home/appuser/.poindexter/singer-venv`      | worker                 | GA4/GSC singer tap venvs the tap runner executes.            |
 
@@ -100,4 +101,4 @@ docker exec poindexter-worker bash -c '
 docker inspect poindexter-worker --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}'
 ```
 
-A correctly mounted worker reports `uid: 1001`, lists 7 bind mounts under `/home/appuser/.poindexter`, shows the historical host-side podcasts, and `docker inspect` shows no mount under `/root`.
+A correctly mounted worker reports `uid: 1001`, lists the bind mounts in the table above, shows the historical host-side podcasts, and `docker inspect` shows no mount under `/root`.
