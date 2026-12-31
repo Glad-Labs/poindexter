@@ -10,8 +10,8 @@ describes the per-step-pin model that replaced it.
 > **Migrating from the tier API?** Replace `resolve_tier_model(pool, "standard")`
 > at a call site with a direct read of that step's `*_model` pin (see the
 > inventory below), and seed the pin in `settings_defaults.py` /
-> `0000_baseline.seeds.sql`. The `cost_tier.*.model` rows are deleted by
-> migration `20260623_210500_drop_cost_tier_model_seeds.py`.
+> `0000_baseline.seeds.sql`. No install carries `cost_tier.*.model` rows any
+> more: the migration that dropped them is folded into the baseline.
 
 ## Why this exists
 
@@ -53,9 +53,9 @@ Per `feedback_no_silent_defaults.md`, an unset pin is a
 configuration bug, not a quiet default. The reaction depends on whether the step
 is on the critical content path:
 
-- **Critical steps** (writer, critic, the LLM-judge QA rails, hygiene-summary
-  jobs) → `notify_operator(critical=True)` + raise. The pipeline halts loudly
-  rather than degrade output quality silently.
+- **Critical steps** (critic, the LLM-judge QA rails, social copy) →
+  `notify_operator(critical=True)` + raise. The step fails loudly rather than
+  degrade output quality silently.
 - **Non-critical enhancers** (title regen, the media/video director stages, the
   image-gen prompt synthesiser) → log + soft-skip or return `None`, so a missing
   optional pin degrades that one enhancement without killing the post. Several
@@ -75,30 +75,45 @@ return model.removeprefix("ollama/")  # OllamaClient wants the bare name
 
 ## Per-step pin inventory
 
-Each model-selecting call site and the pin it reads. To move a step to a
-different model, set its pin — nothing else is affected.
+The model-selecting call sites of the content, media, QA and ops paths, and the
+pin each one reads. To move a step to a different model, set its pin; nothing
+else is affected. "Local writer" is the resolver described
+[below](#satellite-phases-the-local-writer-resolver).
 
-| Call site                                                       | Pin (`app_settings` key)                             | On unset                                  |
-| --------------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------- |
-| `ai_content_generator` (writer)                                 | `pipeline_writer_model` → `pipeline_fallback_model`  | critic rejects everything → check the pin |
-| `multi_model_qa` critic + gate critics                          | `pipeline_critic_model` → `qa_fallback_critic_model` | notify(critical) + raise                  |
-| `self_review.self_review_and_revise`                            | `writer_self_review_model`                           | notify + raise                            |
-| `title_generation` (SEO title regen)                            | `pipeline_writer_model`                              | notify(advisory) + return None            |
-| `podcast_service` (script generation)                           | `podcast_script_model` → `default_ollama_model`      | notify + regex-script fallback            |
-| `image_service` (search-query gen)                              | `image_search_query_model`                           | notify + raise                            |
-| `image_decision_agent` (image direction)                        | `model_role_image_decision`                          | notify + page                             |
-| `image_providers.ai_generation` (image-gen prompt synth)        | `image_prompt_model`                                 | soft fallback prompt                      |
-| `stages.generate_media_scripts`                                 | `video_scene_model` → `default_ollama_model`         | skip stage (non-critical)                 |
-| `stages.generate_video_shot_list` / `review_…`                  | `video_director_model` → `video_scene_model`         | skip stage (non-critical)                 |
-| `retention_summarize_to_table`, `retention_embeddings_collapse` | `memory_compression_summary_model`                   | notify(critical) + raise                  |
-| `social_poster` (social copy gen)                               | `social_poster_fallback_model`                       | notify(critical) + raise                  |
-| `ragas_eval` (judge model)                                      | `ragas_judge_model`                                  | notify(critical) + raise                  |
-| `deepeval_rails` (judge model)                                  | `deepeval_judge_model`                               | notify(critical) + raise                  |
-| `self_consistency_rail` (agreement probe)                       | `pipeline_local_writer_model` → writer (if local)    | advisory — degrade to skipped             |
-| `narrate_bundle` (dev-diary narration)                          | `pipeline_local_writer_model` → writer (if local)    | fail loud (paid writer + no local pin)    |
-| `pipeline_architect` (graph composition)                        | `pipeline_architect_model` → local writer            | fail loud (raise; no local pin)           |
-| `triage_routes` (alert triage)                                  | `ops_triage_writer_model` → local writer             | advisory — empty diagnosis                |
-| `remediation_routes` (firefighter select)                       | `ops_firefighter_model` → local writer               | advisory — degrade to abstain             |
+| Call site                                                | Pin (`app_settings` key)                                              | On unset                                                         |
+| -------------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `two_pass_writer` (writer on `canonical_blog`)           | `pipeline_writer_model`                                               | raise; the draft fails                                           |
+| `ai_content_generator` (direct writer path)              | `pipeline_writer_model` → `pipeline_fallback_model`                   | logs "no writer model configured" and serves template filler     |
+| `multi_model_qa` critic + gate critics                   | `pipeline_critic_model` → `qa_fallback_critic_model`                  | notify(critical) + raise                                         |
+| `qa.rewrite` (QA rescue)                                 | `qa_rewrite_model` → `pipeline_writer_model`                          | raise                                                            |
+| `qa.title_coherence`, `qa.person_mention`                | own pin → `pipeline_seo_model` → `pipeline_local_writer_model`        | dispatcher default                                               |
+| `self_review` (detect)                                   | `writer_self_review_review_model` → `writer_self_review_model`        | as below                                                         |
+| `self_review` (revise)                                   | `writer_self_review_model`                                            | notify(advisory) + raise; the step is skipped                    |
+| `title_generation`                                       | `pipeline_title_model` → `pipeline_writer_model`                      | notify(advisory) + return None                                   |
+| `seo.*` metadata atoms                                   | `pipeline_seo_model` → `pipeline_writer_model`                        | code-written metadata, logged                                    |
+| `podcast_service` (script generation)                    | `podcast_script_model` → `default_ollama_model`                       | notify + regex-script fallback                                   |
+| `image_providers.pexels` (search-query gen)              | `image_search_query_model`                                            | notify(advisory) + searches on the raw topic                     |
+| `image_decision_agent` (image direction)                 | `model_role_image_decision`                                           | notify(advisory) + empty plan                                    |
+| `image_providers.ai_generation` (image-gen prompt synth) | `image_prompt_model`                                                  | soft fallback prompt                                             |
+| `stages.generate_media_scripts`                          | `video_scene_model` → `default_ollama_model`                          | skip stage (non-critical)                                        |
+| `stages.generate_video_shot_list` / `review_…`           | `video_director_model` → `video_scene_model` → `default_ollama_model` | skip stage (non-critical)                                        |
+| `screenplay` (video stories)                             | `story_writer_model` → local writer                                   | raise                                                            |
+| `news_shorts` (Short script)                             | `news_shorts_script_model` → `video_director_model`                   | the run stops with that reason                                   |
+| `post_summaries` (AI-search summaries)                   | `post_summary_model` → local writer                                   | raise                                                            |
+| `taste_review` (topic and draft taste)                   | `taste_review_model` → local writer                                   | raise                                                            |
+| `retention_embeddings_collapse`                          | `memory_compression_summary_model`                                    | raise; nothing is deleted, and the policy's `last_error` says so |
+| `retention_summarize_to_table`                           | `memory_compression_summary_model`                                    | notify(critical) + a joined preview instead of a summary         |
+| `social_poster` (social copy gen)                        | `social_poster_fallback_model`                                        | notify(critical) + raise                                         |
+| `ragas_eval` (judge model)                               | `ragas_judge_model`                                                   | notify(critical) + raise                                         |
+| `deepeval_rails` (judge model)                           | `deepeval_judge_model`                                                | notify(critical) + raise                                         |
+| `self_consistency_rail` (agreement probe)                | local writer                                                          | advisory — degrade to skipped                                    |
+| `narrate_bundle` (dev-diary narration)                   | local writer                                                          | raise                                                            |
+| `pipeline_architect` (graph composition)                 | `pipeline_architect_model` → local writer                             | raise                                                            |
+| `triage_routes` (alert triage)                           | `ops_triage_writer_model` → local writer                              | advisory — empty diagnosis                                       |
+| `remediation_routes` (firefighter select)                | `ops_firefighter_model` → local writer                                | advisory — degrade to abstain                                    |
+
+The list is the main paths, not every pin. `docs/reference/app-settings.md` has
+them all.
 
 The two LLM-judge advisory rails (`ragas_eval`, `deepeval_rails`) and the two
 hygiene-summary jobs (`retention_embeddings_collapse`, `retention_summarize_to_table`)
@@ -108,10 +123,12 @@ is pinned by `tests/unit/services/migrations/test_hygiene_summary_model_rightsiz
 
 ### Satellite phases: the local-writer resolver
 
-Five **satellite** phases — the `self_consistency` QA probe, the `narrate_bundle`
-dev-diary writer, the `pipeline_architect` graph-composition LLM, and the
-`triage_routes` / `remediation_routes` firefighter routers — need a writer-grade
-model but must never bill cloud prices. They resolve through
+**Satellite** phases — the `self_consistency` QA probe, the `narrate_bundle`
+dev-diary writer, the `pipeline_architect` graph-composition LLM, the
+`triage_routes` / `remediation_routes` firefighter routers, and since then the
+screenplay, post-summary and taste-review steps — need a writer-grade model but
+must not bill cloud prices because the writer does. They bill only when their own
+pin names a cloud model. Without one they resolve through
 `llm_text.resolve_local_writer_model`, which returns the
 `pipeline_local_writer_model` pin, else `pipeline_writer_model` **only when it
 is itself local** (reusing `dispatcher._is_paid_llm_call` to decide), else fails

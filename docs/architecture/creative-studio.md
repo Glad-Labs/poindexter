@@ -21,12 +21,12 @@ seven steps with the cast, length and style in config. The node config keys belo
 are how a plan passes its creative choices; each falls back to a
 `story_default_*` setting.
 
-| Atom                      | Reads                                                          | Writes                                                                            | Node config                                                                                                                                                                                                                                    |
-| ------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `story.cast_characters`   | `topic`                                                        | `screenplay_cast`, `screenplay_visual_style`, `screenplay_narrator`, `cast_sheet` | `screenplay_format`, `screenplay_target_seconds`, `screenplay_brief`, `screenplay_cast` (slugs that must appear), `screenplay_visual_style`, `screenplay_narrator`                                                                             |
-| `story.write_screenplay`  | `topic`                                                        | `screenplay`                                                                      | `screenplay_format` (explainer, story, dialogue, sketch), `screenplay_cast` (persona slugs), `screenplay_target_seconds`, `screenplay_brief`, `screenplay_tone`, `screenplay_narrator` (`none` = cast only, or the persona slug that narrates) |
-| `media.render_dialogue`   | `screenplay`                                                   | `long_narration_audio_path`, `video_long_script`, `dialogue_timeline`             | `dialogue_narrator_persona`                                                                                                                                                                                                                    |
-| `media.direct_screenplay` | `screenplay`, `dialogue_timeline`, `long_narration_audio_path` | `video_shot_list`                                                                 | `screenplay_visual_style` (art style for every still)                                                                                                                                                                                          |
+| Atom                      | Reads                                                          | Writes                                                                            | Node config                                                                                                                                                                                                                                            |
+| ------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `story.cast_characters`   | `topic`                                                        | `screenplay_cast`, `screenplay_visual_style`, `screenplay_narrator`, `cast_sheet` | `screenplay_format`, `screenplay_target_seconds`, `screenplay_brief`, `screenplay_cast` (slugs that must appear), `screenplay_visual_style`, `screenplay_narrator`                                                                                     |
+| `story.write_screenplay`  | `topic`                                                        | `screenplay`                                                                      | `screenplay_format` (explainer, story, dialogue, sketch, visual), `screenplay_cast` (persona slugs), `screenplay_target_seconds`, `screenplay_brief`, `screenplay_tone`, `screenplay_narrator` (`none` = cast only, or the persona slug that narrates) |
+| `media.render_dialogue`   | `screenplay`                                                   | `long_narration_audio_path`, `video_long_script`, `dialogue_timeline`             | `dialogue_narrator_persona`                                                                                                                                                                                                                            |
+| `media.direct_screenplay` | `screenplay`, `dialogue_timeline`, `long_narration_audio_path` | `video_shot_list`                                                                 | `screenplay_visual_style` (art style for every still)                                                                                                                                                                                                  |
 
 A plan can also change creative settings for itself or one step, such as a
 calmer voice for one character or a different coat this time, without
@@ -152,6 +152,48 @@ thinks "RAM is RAM", Mira's desk-and-bookshelf analogy turns him, he ends on
 "I just need a bigger desk!") with 4 action beats and an arc from frustrated
 to triumphant.
 
+### After the first draft: an editor's rounds
+
+A first draft used to go straight to the storyboard and read like one. Since
+2026-10-14 `edit_screenplay` works on it first, for up to `story_edit_rounds`
+rounds:
+
+1. **Cold read** (`story.cold_read`). A reader who gets only what the audience
+   gets, the lines and actions, tells the story back: who wants what, why it ends
+   that way, which choices don't follow, and what it could not follow.
+2. **Continuity** (`story.continuity`) lists beats that contradict earlier ones.
+3. **Notes** (`story.edit_notes`). The editor calls the script ready or gives up
+   to `story_edit_max_notes` notes, and `revise_screenplay` applies them. Code
+   overrules "ready" while the reader is lost, a beat contradicts another, or the
+   ending never shows the main character changed.
+
+Then the **dialogue pass** (`story.dialogue_pass`) rewrites lines for plain speech
+and voice. It returns lines by beat number, so actions, order and speakers cannot
+move. A last cold read follows, and whatever is still unclear goes on the draft's
+notes. Each step can have its own model (`story_editor_model`,
+`story_cold_read_model`, `story_continuity_model`, `story_dialogue_model`; empty
+means the editor's, then the writer's).
+
+### Length, audience and borrowed plots
+
+- A `story` runs at least `story_min_story_seconds` (120). A shorter one is
+  refused with `sketch` suggested.
+- `story_audience` says who the pieces are for (all ages by default) and how dark
+  an ending may go.
+- `screenplay_source` adapts a public-domain tale. Only titles on
+  `story_source_tales` are accepted, because the list is what makes the retelling
+  free to make. The plot is kept, and its elements are translated into the cast's
+  world.
+- `story_cast_rule` is one standing casting rule for every piece. It is empty by
+  default.
+
+### The visual format
+
+`visual` tells the story in what the audience sees, with few lines: at most
+`story_visual_max_lines_per_minute` (4) of about `story_visual_words_per_line` (9)
+words, and at most `story_max_characters_per_shot` (2) people in an action. The
+writer may give an action its own length, from 1 to 10 seconds, for a held moment.
+
 ## Voicing: one track, measured
 
 `services/dialogue_audio.py` speaks every line in its speaker's persona voice
@@ -164,11 +206,17 @@ normalization as narration. Clips are joined with pauses:
 | At a scene change            | `story_scene_gap_seconds`    |
 | For an action beat           | `story_action_beat_seconds`  |
 
-The action-beat pause gives the shot that shows the action some screen time.
+The action-beat pause gives the shot that shows the action some screen time. An
+action the writer gave its own length uses that instead.
 
 Durations are measured with ffprobe, never estimated, because the shot list
 cuts lip-sync windows from this track. A line that fails twice raises.
 Re-voicing it would put one character's words in another's mouth.
+
+Each voiced line is heard back by speech-to-text and voiced again, up to
+`story_line_check_retries` times, when the words heard cover less than
+`story_line_min_recall` of it. Good takes are cached (`story_line_cache_dir`), so
+revising a script re-voices only the lines that changed.
 
 The narrator is a persona too (`story_default_narrator_persona`). Without one,
 narration uses the house voice.
@@ -199,11 +247,13 @@ gives a cartoon a soundtrack. Before it, cartoons were voices only.
    fill its scene, and sounds up to `story_score_max_sound_seconds`.
 3. ffmpeg lays each piece on the dialogue timeline: music across its scene
    with `story_score_fade_seconds` fades, and each sound at its action's
-   start, `story_score_sfx_gain_db` above the music. The result is one track
-   the length of the dialogue.
+   start, `story_score_sfx_gain_db` above the music. Every piece is leveled to
+   `story_score_music_lufs` first, and a limiter holds the peaks. The result is
+   one track the length of the dialogue.
 
 That track becomes `video_ambient_audio_path`, which the renderer mixes
-under the dialogue as the soundtrack. Everything is best-effort: no engine, a
+under the dialogue as the soundtrack, at `story_score_dbfs` where nobody speaks
+and lower under the lines (`story_score_duck`). Everything is best-effort: no engine, a
 failed plan or nothing generated renders voices-only, as before.
 `story_score_enabled` turns it off.
 
@@ -220,17 +270,34 @@ shots tile the dialogue track exactly:
   seamless S2V chunk (`presenter_window_budget_s`, about 4.7 s), because a
   chunk seam visibly jumps. The rest of a longer line becomes a **reaction
   shot**: the scene's other characters listening, with the voice over it.
-- **Narration, action beats, and characters without a portrait** become scene
-  stills. They are animated (`generative`) within `video_hero_shots_max`,
-  longest first. The rest alternate between Ken Burns and static stills so the
-  schema's pacing rule holds.
+- **Action beats** are each their own shot. With `story_action_motion=keyframes`
+  (the default) the moment is drawn twice, before and after, and the two drawings
+  are joined by a dissolve, a flicker or a cut. `animate` hands the picture to
+  the video model instead; its movement was the weakest part of the early
+  cartoons.
+- **Narration and off-screen lines** become stills or reactions of the scene.
+  They move the same way as action beats, within `story_max_animated_shots`
+  (-1 = all of them). The rest alternate between Ken Burns and static stills so
+  the schema's pacing rule holds.
+- **Each scene opens on a landscape** held `story_establishing_seconds`, with
+  nobody in it, unless the scene opens on an action. It and the scene's other
+  wide shots are camera moves over a painting (`story_wide_motion`).
+- **Camera setups:** a speaker's lines rotate through `story_talking_framings`,
+  so one character never gets the same picture twice running.
+- **Entrances and exits:** a character who enters partway is out of the scene's
+  shots until then, and gone after an exit.
 - **Repeated speakers:** a third talking shot in a row by one speaker becomes
   a reaction shot of the listener.
-- **Short beats** (under `story_min_insert_seconds`, 2.5 s) are the scene's
+- **Short beats** other than actions (under `story_min_insert_seconds`, 2.5 s) are the scene's
   **master shot**: one wide picture of the scene's characters in its setting
   (`story_scene_master_template`), drawn once per scene and reused.
 - **Very short shots** (under `story_min_shot_seconds`) fold into a neighbouring
   still.
+
+Before the pictures, one call designs up to `story_max_props` props, the objects
+the story turns on, so each looks the same in every shot. Each scene also has a
+colour palette, and each place has one empty background plate that is reused when
+the story returns there.
 
 Visuals come from an LLM. One `story.shot_visuals` call writes a picture and a
 motion line per reaction and longer insert (master shots are fixed). It is told
@@ -295,6 +362,9 @@ Qwen-Image-Edit-2511 in ComfyUI with a 4-step Lightning add-on, draws each
 still with the cast's portraits as references, which keeps both identity and
 art style:
 
+- **Model sheets.** Each character is drawn once from the front, three-quarter
+  and side (`services/model_sheets.py`, `story_turnarounds_enabled`). Shots are
+  drawn from the full-body view on it.
 - **Stills and animated-shot first frames** use the portraits of the
   characters in the shot as references. A shot that shows nobody passes the
   cast portraits as style-only references, so backgrounds match too.
@@ -318,6 +388,11 @@ is whom is `video_reference_*_template`, and the model files and sampler
 settings are also `video_reference_*` settings. Any failure falls back to the
 old path (text still, fixed portrait), and `video_reference_frames_enabled`
 turns the whole thing off. Blog videos never take this path.
+
+**No stand-ins.** Since 2026-10-14 a cartoon does not substitute stock footage or
+a title card for a shot it cannot draw: it draws again, up to
+`story_shot_render_attempts` more times, and otherwise fails the render.
+`story_allow_fallbacks` brings the substitutes back.
 
 A line that fails to voice now runs the shared VRAM reclaim ladder, keeping
 Chatterbox, before its one retry. On 2026-10-12 a narrator line OOM'd because
@@ -386,7 +461,6 @@ GPU time.
 
 ## Not yet
 
-- A music-bed atom.
 - Two characters lip-synced in one shot. Dialogue cuts between speakers.
 
 ## Drafting in the chat
@@ -471,6 +545,11 @@ shots the note is about, and only those are redrawn (into `-v<n>` files);
 every other shot keeps its picture. The payload keeps the shot list and the
 timeline, which phase 3 renders from.
 
+**Rough cut.** A storyboard also becomes a watchable video before anything
+animates (`services/rough_cut.py`, `storyboard_rough_cut_enabled`): the stills
+timed to the voices, scored, captioned, and with director's notes on it.
+Rendering the storyboard later uses the same score.
+
 Storyboards wait for a running render like cast drafts, and voice before
 they draw (`_ensure_voice_headroom`).
 
@@ -481,8 +560,9 @@ draft into the video, from the chat. No architect is involved: the draft is
 the plan (`creative_drafts.render_spec`).
 
 - **Script draft:** `story.load_draft` → `media.render_dialogue` →
-  `media.direct_screenplay` → `media.transcribe_narration` →
-  `media.render_long_video` → `media.qa` → `media.persist`.
+  `media.direct_screenplay` → `media.score_screenplay` →
+  `media.transcribe_narration` → `media.render_long_video` → `media.qa` →
+  `media.persist` → `media.director_notes`.
 - **Storyboard draft:** `story.load_draft` hands over the screenplay,
   timeline, shot list and full-quality dialogue track (`audio_master_url`)
   it was storyboarded with. The render skips voicing and directing and
@@ -538,3 +618,15 @@ clips.
 Fallback clips (a substitute or a branded card) are not kept, so a revision
 retries them. Caches untouched for `video_clip_cache_keep_days` are pruned
 when the next render writes one.
+
+### Director's notes and the YouTube package
+
+The last step of every cartoon render, `media.director_notes`
+(`services/director_notes.py`), looks at each drawn shot in the finished video and
+writes ranked notes. A `redo` note names shots and says how to redraw them, which
+is what `revise_render` takes. The review is stored on the video's asset row and
+shown on the card; it never fails a render.
+
+A **package** draft (`services/video_package.py`) writes a finished cartoon's
+YouTube title, description and tags and makes its thumbnail from a frame. Keep
+stores it on the video, and that is what uploads.

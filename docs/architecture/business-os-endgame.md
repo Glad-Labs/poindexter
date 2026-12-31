@@ -146,8 +146,8 @@ The repo root is _not_ in the build context, so a repo-root `skills/` tree is
 invisible inside the container — loading it crashed the worker (the prompt
 manager resolved a repo-root path that only existed on the host). Pipeline skills
 therefore live _inside the package_, as a sibling of the old `prompts/` dir, and
-resolve via a package-relative path (`Path(__file__).parent.parent / "skills"`) —
-identical on the host and at `/app/skills` in the container. Operator skills are
+resolve via a path relative to the package, identical on the host and at
+`/app/poindexter/skills` in the container. Operator skills are
 read by the Claude/agent runtime, which sees the whole repo, so they stay at the
 repo root. The `SKILL.md` _format_ (the owned seam) is the same in both trees.
 

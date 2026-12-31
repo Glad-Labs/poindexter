@@ -3472,12 +3472,9 @@ class GPUScheduler:
                     " (hard)" if hard else "",
                 )
             if hard:
-                # No busy_check: image-gen has no in-flight guard at all
-                # (poindexter#1024 — a reclaim mid-still-phase self-exits it
-                # and fails every remaining shot). This verification cannot
-                # make that worse: it only ever fires when the unload freed
-                # NOTHING, i.e. when the self-exit did not happen and there
-                # is no in-flight work to lose. Fixing the guard is #1024.
+                # No busy_check: the server itself declines while it is
+                # generating (``busy_generation_in_flight``, poindexter#1024),
+                # and _trusted_decline never restarts on that answer.
                 await self._verify_reclaim_or_restart(
                     service="image-gen",
                     container="poindexter-image-gen-server",
