@@ -1,8 +1,8 @@
 # App settings reference
 
-> **Auto-generated from live `app_settings` table on 2026-12-30.**  
+> **Auto-generated from live `app_settings` table on 2026-12-31.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
-> 657 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
+> 650 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
 > Generated values are example/per-operator. Set yours via `poindexter settings set <key> <value>` (add `--secret` to store the value encrypted with `is_secret=true`).
 
@@ -41,7 +41,7 @@ The worker re-reads on every poll; no restart needed.
 - [experiments](#experiments) (3 keys)
 - [features](#features) (3 keys)
 - [firefighter](#firefighter) (7 keys)
-- [general](#general) (291 keys)
+- [general](#general) (284 keys)
 - [gpu](#gpu) (1 key)
 - [identity](#identity) (16 keys)
 - [image](#image) (2 keys)
@@ -284,10 +284,6 @@ The worker re-reads on every poll; no restart needed.
 | `default_workflow_gates` | `topic,draft,final` |  | Comma-separated gate sequence applied to new posts when --gates isn't passed. Empty string = fully autonomous (no hum... |
 | `development_mode` | `false` |  | Enable development mode |
 | `devto_api_base` | `https://dev.to/api` |  | Auto-seeded by services.settings_defaults (#379) |
-| `devto_min_reactions` | `20` |  |  |
-| `devto_per_page` | `15` |  |  |
-| `devto_tag` | `` |  |  |
-| `devto_top_days` | `7` |  |  |
 | `disable_auth_for_dev` | `false` |  | Disable auth in development |
 | `docker_port_forward_watch_list` | `[{"container": "poindexter-pyroscope"...` |  |  |
 | `embed_model` | `nomic-embed-text` |  | Auto-seeded by services.settings_defaults (#379) |
@@ -354,8 +350,6 @@ The worker re-reads on every poll; no restart needed.
 | `grafana_alert_sync_interval_cycles` | `3` |  |  |
 | `grafana_user` | `admin` |  | Grafana admin username |
 | `guardrails_enabled` | `false` |  |  |
-| `hn_min_score` | `50` |  |  |
-| `hn_top_stories` | `20` |  |  |
 | `host_home` | `` |  | Host home directory for Docker volume mounts |
 | `image_gen_enabled` | `true` |  | Master toggle for the image-gen featured/inline image pipeline. When false, source_featured_image skips the image-gen... |
 | `image_gen_server_url` | `http://image-gen-server:9836` |  | Image generation server URL (compose service DNS — resolvable container-to-container over the shared network; never a... |
@@ -513,7 +507,6 @@ The worker re-reads on every poll; no restart needed.
 | `smtp_port` | `587` |  | Auto-seeded by services.settings_defaults (#379) |
 | `smtp_use_tls` | `true` |  | Auto-seeded by services.settings_defaults (#379) |
 | `stable_audio_open_server_url` | `` |  | Auto-seeded by services.settings_defaults (#379) |
-| `stage_timeout_draft` | `1700` |  |  |
 | `storage_access_key` | `` |  | S3/R2 access key ID (paired with the storage_secret_key secret). is_secret=false by design — it can't authenticate al... |
 | `storage_bucket` | `` |  |  |
 | `storage_endpoint` | `` |  |  |
@@ -797,17 +790,17 @@ The worker re-reads on every poll; no restart needed.
 | `auto_publish_threshold` | `0` |  | Quality score threshold for auto-publishing (0=disabled) |
 | `brain_auto_cancel_grace_minutes` | `10` |  | Extra grace period the brain daemon adds on top of stale_task_timeout_minutes before flipping a stuck task to failed.... |
 | `create_post_dedup_threshold` | `0.75` |  | Cosine similarity at/above which a caller-supplied topic (create_post MCP tool / POST /api/tasks) is refused as a nea... |
-| `daily_post_limit` | `4` |  | Maximum posts to generate per day |
+| `daily_post_limit` | `4` |  | Auto-publishing stops for the day once this many posts have gone live. Publishing by hand is not limited. |
 | `default_template_slug` | `canonical_blog` |  | Lane C cutover switch: when set, every new pipeline_tasks row without an explicit caller-supplied template_slug gets ... |
 | `max_approval_queue` | `100` |  | Restored 2026-04-24 after backlog cleared |
-| `max_posts_per_day` | `8` |  | Maximum posts to publish per day |
+| `max_posts_per_day` | `8` |  | Not in force: reserved for paced publishing, which nothing turns on yet. daily_post_limit is the limit on auto-publis... |
 | `min_curation_score` | `75` |  | Minimum QA score to surface for human review (below this = auto-reject) |
 | `pipeline_architect_model` | `ollama/gemma3:27b` |  | Local Ollama model the architect-LLM uses to compose pipelines from intent + atom catalog. Cloud models are opt-in on... |
 | `pipeline_architect_timeout_seconds` | `120.0` |  | Max seconds to wait for the architect LLM to emit its JSON graph spec before timing out and falling back to a default... |
 | `pipeline_gate_draft_gate` | `off` |  | HITL approval gate 'draft_gate': on/off. When on, the canonical_blog pipeline pauses after the writer stage via LangG... |
 | `pipeline_streaming_channel` | `discord` |  | Where TemplateRunner.run streams per-node progress via its on_event callback: 'discord' (default — existing Discord p... |
 | `pipeline_streaming_min_edit_interval_s` | `5` |  | Minimum seconds between Telegram editMessageText calls when pipeline_streaming_channel='telegram'. Rapid node complet... |
-| `publish_spacing_hours` | `4` |  | Minimum hours between published posts |
+| `publish_spacing_hours` | `4` |  | Hours after the last queued post that the console suggests for the next one. Not enforced. |
 | `require_human_approval` | `true` |  | When true, all content requires human approval before publishing |
 | `seed_url_fetch_timeout_seconds` | `10` |  | URL-based topic seeding: total HTTP timeout (seconds) for the seed_url fetch on POST /api/tasks. Short by design — if... |
 | `seed_url_max_bytes` | `1048576` |  | URL-based topic seeding: hard cap (bytes) on the decoded response body. Guards against pathological pages that would ... |
