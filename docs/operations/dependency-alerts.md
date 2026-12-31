@@ -65,17 +65,21 @@ state, because no parent had released a version with the fix. Each one is now
 carried by an npm `overrides` entry. An override outlives its reason unless
 someone removes it, so here is each one with the condition that retires it:
 
-| Where                                           | Override                                                                   | Parent that blocks the fix                                                                            | Remove when                                                                                                     |
-| ----------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| root `package.json`                             | `shell-quote: ^1.11.0`                                                     | `concurrently` 10.0.5 pins `1.9.0`                                                                    | `concurrently` depends on `>=1.11.0`                                                                            |
-| root `package.json`                             | `markdownlint-cli > js-yaml ^5.4.1, markdown-it ^14.3.1, smol-toml ^1.9.0` | `markdownlint-cli` 0.49.1 pins `~5.2.1` / `~14.3.0` / `~1.7.0`                                        | `markdownlint-cli` ships wider ranges                                                                           |
-| root `package.json`                             | `micromark-extension-math > katex ^0.18.2`                                 | `micromark-extension-math` 3.1.0 wants `^0.16.0`                                                      | it accepts 0.18 (markdownlint parses math syntax and never renders it, so katex's API change does not reach it) |
-| root `package.json`                             | `@tailwindcss/typography > postcss-selector-parser ^7.1.6`                 | typography 0.5.20 pins `6.0.10`                                                                       | typography moves to 7.x                                                                                         |
-| root `package.json`                             | `parse5: ^8.1.1`                                                           | `jsdom` 26.1.0 (via `jest-environment-jsdom` 30.5.2) wants `^7.2.1`; `@types/jsdom` 21 wants `^7.0.0` | `jest-environment-jsdom` depends on a `jsdom` that asks for parse5 `^8.1.1` (jsdom 31 does)                     |
-| each `infrastructure/cloudflare/*/package.json` | `sharp: ^0.35.5`                                                           | `miniflare` (via wrangler) pins `0.35.4`                                                              | the wrangler bump that moves miniflare past 0.35.4                                                              |
+| Where                                           | Override                                                   | Parent that blocks the fix                                                                            | Remove when                                                                                                     |
+| ----------------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| root `package.json`                             | `micromark-extension-math > katex ^0.18.2`                 | `micromark-extension-math` 3.1.0 wants `^0.16.0`                                                      | it accepts 0.18 (markdownlint parses math syntax and never renders it, so katex's API change does not reach it) |
+| root `package.json`                             | `@tailwindcss/typography > postcss-selector-parser ^7.1.6` | typography 0.5.20 pins `6.0.10`                                                                       | typography moves to 7.x                                                                                         |
+| root `package.json`                             | `parse5: ^8.1.1`                                           | `jsdom` 26.1.0 (via `jest-environment-jsdom` 30.5.2) wants `^7.2.1`; `@types/jsdom` 21 wants `^7.0.0` | `jest-environment-jsdom` depends on a `jsdom` that asks for parse5 `^8.1.1` (jsdom 31 does)                     |
+| each `infrastructure/cloudflare/*/package.json` | `sharp: ^0.35.5`                                           | nothing any more: `miniflare` (via wrangler) pins the fixed `0.35.5`                                  | the next wrangler bump; dropping it alone only moves folders in the lockfile                                    |
+| each `infrastructure/cloudflare/*/package.json` | `ws: ^8.23.2`                                              | `miniflare` pins `8.23.1`                                                                             | the wrangler bump that moves miniflare to 8.23.2 or later                                                       |
 
 Check whether a parent has caught up with
 `npm view <parent> dependencies.<pkg>`.
+
+Two root rows were retired on 2026-12-30. `concurrently` 10.1 pins
+`shell-quote` 1.12.0. `markdownlint-cli` 0.50 asks for `markdown-it` 15, and the
+override was holding it at 14: an override left in place too long pins the old
+version instead of the fixed one.
 
 The `web/starter` row (`postcss-selector-parser: ^7.1.6`, blocked by Tailwind
 3.4) was retired on 2026-12-21 when the starter moved to Tailwind 4. Its
