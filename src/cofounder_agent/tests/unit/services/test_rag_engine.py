@@ -111,11 +111,9 @@ class TestFactoryDefaults:
 
     @pytest.mark.asyncio
     async def test_embed_base_url_overrides_localhost_default(self):
-        """A site_config-less caller (MemoryClient._search_via_rag_engine)
-        resolves the Ollama endpoint from the pool and passes it as
-        `embed_base_url`. It must beat the localhost default — otherwise the
-        embed query hits container-local :11434 (no Ollama) and every RAG
-        lookup returns zero hits. Regression guard for the 2026-07-11 fix."""
+        """A caller that passes the Ollama address and no settings must not be
+        sent to container-local :11434, where no Ollama listens and every
+        lookup returns nothing."""
         retriever = await get_rag_retriever(
             pool=MagicMock(),
             embed_base_url="http://host.docker.internal:11434",

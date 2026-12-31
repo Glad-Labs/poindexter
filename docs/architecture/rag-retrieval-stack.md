@@ -171,15 +171,13 @@ Headline: **`deep_head_recall_gap`** = head recall@5 − deep recall@5.
 
 ### Two traps this harness must keep guarding against
 
-**1. It must mirror the real consumer, not the config.** `score_retrieval`
-deliberately does **not** pass `site_config` to `get_rag_retriever`, because the
-entire settings block there is gated on `if site_config is not None`. Passing
-one activates `rag_source_filter` (`'posts'` on this install) — the first run did
-exactly that and scored `claude_sessions`/`memory`/`audit` at a flat `0.000`
-across 82 of 120 cases. That was not a quality finding; it was a scope no
-consumer uses. `MemoryClient._search_via_rag_engine` is the **only** production
-caller and it passes explicit parameters with no config object, so the eval
-reproduces that shape.
+**1. It must mirror the real consumer, not the config.** `score_retrieval` calls
+`get_rag_retriever` with the arguments `MemoryClient._search_via_rag_engine`
+passes: the settings, plus `source_filter=[]` when no table is named. Leaving
+`source_filter` at `None` applies `rag_source_filter` (`'posts'` on this install).
+The first run did exactly that and scored `claude_sessions`/`memory`/`audit` at a
+flat `0.000` across 82 of 120 cases. That was not a quality finding; it was a scope
+no consumer uses.
 
 > So `rag_source_filter` has no effect on `MemoryClient` searches. It only reaches the
 > writer's snippets, when `writer_rag_source_filter` is empty.
@@ -223,6 +221,23 @@ those that leave out summaries.
 
 A fourth stage, `rag_graph_expand_enabled`, adds linked documents. It is off, and
 `MemoryClient` never turns it on.
+
+### Where the settings come from
+
+`MemoryClient` has a database pool and no `SiteConfig`, so before each search it loads every
+`rag_*` setting, plus the three named in `rag_engine.RAG_SETTING_KEYS`, and hands them to
+`get_rag_retriever`. A change applies to the next search.
+
+It used to pass single values by hand, and each one nobody passed was a code default that
+no setting could change: hybrid and rerank until 2026-05-27, the Ollama address until
+2026-07-11 (every search came back empty), and the rest until 2026-12-31. The last batch
+included `rag_rerank_model_revision`. The worker warmed the pinned reranker at boot, then
+its searches loaded a second copy from upstream `main`.
+
+Three things are deliberately not taken from the settings: the tables searched
+(`rag_source_filter`), linked documents (`rag_graph_expand_enabled`), and the embedding
+model. A query has to be embedded with the model its stored vectors were made with, so
+`MemoryClient` passes its own and `embedding_model` does not reach these searches.
 
 ### Every hit has cleared `min_similarity`
 

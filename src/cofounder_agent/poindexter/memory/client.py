@@ -18,12 +18,15 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 import httpx
 
 from poindexter.brain.docker_utils import hostside_url
+
+if TYPE_CHECKING:
+    from poindexter.services.site_config import SiteConfig
 
 logger = logging.getLogger(__name__)
 
@@ -844,81 +847,37 @@ class MemoryClient:
             return False
         return str(row["value"] or "").strip().lower() in ("true", "1", "yes", "on")
 
-    async def _rag_extras_flags(self) -> tuple[bool, bool]:
-        """Return ``(hybrid_enabled, rerank_enabled)`` from app_settings.
+    async def _rag_site_config(self) -> SiteConfig:
+        """The settings ``get_rag_retriever`` reads, from this client's pool.
 
-        2026-05-27 — added because ``_search_via_rag_engine`` was calling
-        ``get_rag_retriever`` without passing ``site_config``, which made
-        the retriever fall into its tests/bootstrap default branch where
-        ``hybrid`` and ``rerank`` are forced ``False``. Net effect: even
-        with ``rag_engine_enabled=true`` AND ``rag_hybrid_enabled=true``
-        AND ``rag_rerank_enabled=true`` in app_settings (the prod state
-        per CLAUDE.md from 2026-05-16), the LlamaIndex retriever ran
-        vector-only — the BM25+RRF and cross-encoder rerank wrappers
-        were dormant code. This was the "hybrid+rerank wiring is in
-        flight" footnote on the rag_engine row in CLAUDE.md's services
-        table.
+        This client owns a pool and no ``SiteConfig``, and used to pass the
+        retriever a few values by hand. Every setting nobody thought to pass
+        then fell back to a code default without a word: hybrid and rerank
+        until 2026-05-27, the Ollama address until 2026-07-11, and until
+        2026-12-31 the reranker's pinned revision, so live searches loaded
+        whatever upstream ``main`` pointed at. Handing over the settings
+        themselves closes that for the next key too.
 
-        Read directly through the pool (same shape as
-        ``_rag_engine_enabled``) so MemoryClient stays standalone — it
-        doesn't have a SiteConfig wired in like the FastAPI worker does.
-        Best-effort: any read failure returns ``(False, False)`` and the
-        retriever runs vector-only — same behavior as before this fix,
-        which is the safe degrade.
+        ``RAG_SETTING_KEYS`` names the ones outside the ``rag_`` prefix; a test
+        holds it to the keys ``rag_engine`` reads.
         """
-        try:
-            pool = await self._require_pool()
-            async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT key, value FROM app_settings "
-                    "WHERE key IN ('rag_hybrid_enabled', 'rag_rerank_enabled') "
-                    "AND is_active = true"
-                )
-        except Exception:
-            return (False, False)
-        values = {r["key"]: str(r["value"] or "").strip().lower() for r in rows}
-        truthy = ("true", "1", "yes", "on")
-        return (
-            values.get("rag_hybrid_enabled", "") in truthy,
-            values.get("rag_rerank_enabled", "") in truthy,
+        from poindexter.services.rag_engine import RAG_SETTING_KEYS
+        from poindexter.services.settings_read_sink import record_read
+        from poindexter.services.site_config import SiteConfig
+
+        pool = await self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT key, value FROM app_settings "
+                "WHERE (starts_with(key, 'rag_') OR key = ANY($1::text[])) "
+                "AND is_active = true AND NOT is_secret",
+                list(RAG_SETTING_KEYS),
+            )
+        values = {r["key"]: str(r["value"] or "").strip() for r in rows}
+        return SiteConfig(
+            initial_config={k: v for k, v in values.items() if v},
+            read_recorder=record_read,
         )
-
-    async def _rag_embed_base_url(self) -> str | None:
-        """Return the Ollama embed endpoint (``local_llm_api_url``) from
-        app_settings, or ``None`` when unset.
-
-        2026-07-11 — the companion to ``_rag_extras_flags``. Because
-        ``_search_via_rag_engine`` calls ``get_rag_retriever`` WITHOUT a
-        ``site_config`` (MemoryClient is standalone), the retriever fell into
-        its "no site_config" branch where the query-embedding ``base_url`` was
-        hardcoded to ``http://localhost:11434``. Inside the worker container
-        Ollama isn't on localhost — it's on ``host.docker.internal:11434`` (the
-        ``local_llm_api_url`` value) — so every embed failed ("Failed to
-        connect to Ollama") and ``find_similar_posts`` returned zero hits: the
-        internal-linking RAG layer AND the pre-generation semantic-dedup check
-        were both silently dead in prod (~1 injection in 27 runs). The
-        2026-05-27 fix recovered ``hybrid``/``rerank`` from the same branch this
-        way but missed ``base_url``.
-
-        Read directly through the pool (same shape as ``_rag_engine_enabled``)
-        so MemoryClient stays standalone. Returns ``None`` when unset/blank so
-        the retriever keeps its localhost default — the test/bootstrap-safe
-        behavior that avoids reaching a real host Ollama.
-        """
-        try:
-            pool = await self._require_pool()
-            async with pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    "SELECT value FROM app_settings "
-                    "WHERE key = 'local_llm_api_url' AND is_active = true "
-                    "LIMIT 1"
-                )
-        except Exception:  # silent-ok: best-effort settings read; on failure fall back to the retriever's localhost default — a DB-read failure here coincides with broader DB unavailability where RAG is moot (mirrors _rag_engine_enabled / _rag_extras_flags)
-            return None
-        if not row:
-            return None
-        value = str(row["value"] or "").strip()
-        return value or None
 
     async def _search_via_rag_engine(
         self,
@@ -938,28 +897,23 @@ class MemoryClient:
         from poindexter.services.rag_engine import get_rag_retriever
 
         pool = await self._require_pool()
-        # 2026-05-27: explicitly pass `hybrid` + `rerank` so the retriever
-        # honors the operator's app_settings flags. Without these,
-        # get_rag_retriever falls into its "site_config is None" branch
-        # where both default to False — even with the master switch on,
-        # the BM25+RRF and cross-encoder rerank wrappers would never
-        # instantiate. The wrappers themselves have been wired since
-        # 2026-05-10; only this call site was missing the flag pass.
-        hybrid, rerank = await self._rag_extras_flags()
-        # 2026-07-11: also resolve the Ollama embed endpoint from the pool and
-        # pass it explicitly. Without this the retriever's "no site_config"
-        # branch hardcodes localhost:11434, which has no Ollama inside the
-        # worker container — the embed fails and every RAG query returns zero
-        # hits. Same read-from-pool-and-pass pattern as hybrid/rerank above.
-        embed_base_url = await self._rag_embed_base_url()
+        site_config = await self._rag_site_config()
+        rerank = site_config.get_bool("rag_rerank_enabled", False)
         retriever = await get_rag_retriever(
             pool,
+            site_config=site_config,
             top_k=limit,
             min_similarity=min_similarity,
-            source_filter=[source_table] if source_table else None,
-            hybrid=hybrid,
+            # [] and not None: None would apply ``rag_source_filter``, and a
+            # caller that names no table is asking for all of them.
+            source_filter=[source_table] if source_table else [],
             rerank=rerank,
-            embed_base_url=embed_base_url,
+            # Linked documents are added without a similarity check, and the
+            # topic duplicate checks refuse a topic on any hit at all.
+            graph_expand=False,
+            # The model this client stores vectors with. A query embedded with
+            # another one compares nothing with nothing.
+            embed_model=self.embed_model,
         )
         nodes = await retriever.aretrieve(query)
 

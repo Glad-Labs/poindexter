@@ -345,6 +345,27 @@ class TestScoreRetrieval:
         assert res.detail["overall"]["recall@1"] == 1.0
 
     @pytest.mark.asyncio
+    async def test_it_searches_the_way_memory_client_does(self, monkeypatch, gold_case):
+        """The settings reach the retriever, and naming no table means every
+        table. ``None`` there applies ``rag_source_filter``, a scope no consumer
+        uses."""
+        seen = {}
+
+        async def fake_get(*a, **k):
+            seen.update(k)
+            return _FakeRetriever([])
+
+        monkeypatch.setattr("poindexter.services.rag_engine.get_rag_retriever", fake_get)
+        cfg = _Cfg()
+        await score_retrieval(
+            pool=None, site_config=cfg, golden_set=GoldenSet("t", 1, [gold_case])
+        )
+        assert seen["site_config"] is cfg
+        assert seen["source_filter"] == []
+        assert seen["graph_expand"] is False
+        assert seen["embed_model"] == "nomic-embed-text"
+
+    @pytest.mark.asyncio
     async def test_region_stratification_reported(self, monkeypatch, gold_case):
         head = GoldenCase(
             query="q2", candidates=[],

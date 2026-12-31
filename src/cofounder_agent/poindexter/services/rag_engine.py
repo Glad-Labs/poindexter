@@ -360,6 +360,15 @@ def _build_retriever_class():
 # ---------------------------------------------------------------------------
 
 
+# Settings this module reads that do not start with ``rag_``. A caller with a
+# pool and no SiteConfig (``MemoryClient``) loads these plus every ``rag_`` key.
+RAG_SETTING_KEYS: tuple[str, ...] = (
+    "embed_num_gpu",
+    "embedding_model",
+    "local_llm_api_url",
+)
+
+
 async def get_rag_retriever(
     pool: Any,
     *,
@@ -371,18 +380,19 @@ async def get_rag_retriever(
     rerank: bool | None = None,
     graph_expand: bool | None = None,
     embed_base_url: str | None = None,
+    embed_model: str | None = None,
 ) -> Any:
     """Return a LlamaIndex retriever wired to our pgvector schema.
 
     All parameters fall back to ``app_settings`` when omitted. Callers
     pass site_config to enable runtime tuning without code changes.
 
-    ``embed_base_url`` is the Ollama HTTP endpoint for the query-embedding
-    model. When provided it wins over both the ``local_llm_api_url`` setting
-    and the localhost default — it's how a site_config-less caller (e.g.
-    ``MemoryClient._search_via_rag_engine``, which reads the URL from the pool)
-    points the embedder at ``host.docker.internal:11434`` instead of the
-    container-local ``localhost:11434`` where no Ollama is listening.
+    ``source_filter=None`` applies the ``rag_source_filter`` setting; an empty
+    list searches every table.
+
+    ``embed_base_url`` overrides ``local_llm_api_url``, and ``embed_model``
+    overrides ``embedding_model``. Pass the model the stored vectors were made
+    with: a query embedded with a different one matches nothing useful.
 
     Phase C extensions:
     - ``hybrid=True`` (or ``rag_hybrid_enabled`` setting) — wraps the
@@ -401,7 +411,7 @@ async def get_rag_retriever(
         if source_filter is None:
             csv = (site_config.get("rag_source_filter", "") or "").strip()
             source_filter = [s.strip() for s in csv.split(",") if s.strip()] or None
-        model_name = (
+        model_name = embed_model or (
             site_config.get("embedding_model", "") or "nomic-embed-text"
         )
         # local_llm_api_url is the canonical Ollama base-URL setting
@@ -441,11 +451,9 @@ async def get_rag_retriever(
         # a co-tenant's Ollama on host.docker.internal.
         top_k = top_k if top_k is not None else 5
         min_similarity = min_similarity if min_similarity is not None else 0.3
-        model_name = "nomic-embed-text"
-        # embed_base_url (when a site_config-less caller resolved it from the
-        # pool) wins over the localhost default — see the docstring. Without an
-        # override this stays localhost so tests/bootstrap don't reach a real
-        # Ollama on host.docker.internal.
+        model_name = embed_model or "nomic-embed-text"
+        # Without an override this stays localhost so tests/bootstrap don't
+        # reach a real Ollama on host.docker.internal.
         base_url = embed_base_url or "http://localhost:11434"
         retry_attempts = _DEFAULT_EMBED_RETRY_ATTEMPTS
         retry_base_delay = _DEFAULT_EMBED_RETRY_BASE_DELAY
@@ -921,6 +929,7 @@ def _build_rerank_retriever_class():
 
 
 __all__ = [
+    "RAG_SETTING_KEYS",
     "get_rag_retriever",
 ]
 

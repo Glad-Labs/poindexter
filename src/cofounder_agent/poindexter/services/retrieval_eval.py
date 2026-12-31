@@ -151,6 +151,7 @@ async def score_retrieval(
     document is a real, useful hit for every consumer, and penalising it would
     measure chunk-boundary luck instead of retrieval.
     """
+    from poindexter.memory.client import DEFAULT_EMBED_MODEL
     from poindexter.services.rag_engine import get_rag_retriever
 
     # Explicit override wins so this is runnable from the HOST, where the
@@ -162,21 +163,12 @@ async def score_retrieval(
         or None
     )
 
-    # Deliberately does NOT pass ``site_config`` — it mirrors how the only
-    # production caller (``MemoryClient._search_via_rag_engine``) invokes the
-    # retriever: explicit parameters, no config object.
-    #
-    # This is not a style choice. The whole settings block inside
-    # ``get_rag_retriever`` is gated on ``if site_config is not None``, so
-    # passing one activates ``rag_source_filter`` — which is ``'posts'`` on this
-    # install. The first run of this eval did pass site_config and scored
-    # claude_sessions / memory / audit at a flat 0.000 across 82 of 120 cases:
-    # not a quality finding, just a scope no consumer actually uses. Reproducing
-    # the consumer's parameterisation is the only way the number means anything.
-    #
-    # (That ``rag_source_filter`` binds for nobody in production is itself a
-    # finding — see the module's docs section — but it must not silently become
-    # this eval's corpus.)
+    # The same arguments ``MemoryClient._search_via_rag_engine`` passes, because
+    # the number only means something if it measures the search consumers get.
+    # In particular ``source_filter`` is an empty list and never None: None
+    # applies ``rag_source_filter`` (``posts`` on this install), and the first
+    # run of this eval scored claude_sessions / memory / audit at a flat 0.000
+    # across 82 of 120 cases that way.
     if hybrid is None:
         hybrid = bool(site_config.get_bool("rag_hybrid_enabled", False))
     if rerank is None:
@@ -204,13 +196,15 @@ async def score_retrieval(
 
     retriever = await get_rag_retriever(
         pool,
+        site_config=site_config,
         top_k=top_k,
         min_similarity=min_similarity,
-        source_filter=source_filter,
+        source_filter=source_filter or [],
         hybrid=hybrid,
         rerank=rerank,
-        graph_expand=graph_expand,
+        graph_expand=bool(graph_expand),
         embed_base_url=embed_base_url,
+        embed_model=DEFAULT_EMBED_MODEL,
     )
     if rerank_degraded:
         variant = f"{variant}[rerank-DEGRADED]"
