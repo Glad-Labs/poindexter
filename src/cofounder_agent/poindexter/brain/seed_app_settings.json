@@ -167,13 +167,13 @@
       "key": "max_posts_per_day",
       "value": "3",
       "category": "pipeline",
-      "description": "Hard cap on publishes per day"
+      "description": "Not in force: reserved for paced publishing, which nothing turns on yet. daily_post_limit is the limit on auto-publishing."
     },
     {
       "key": "daily_post_limit",
       "value": "1",
       "category": "pipeline",
-      "description": "Soft cap on generation per day"
+      "description": "Auto-publishing stops for the day once this many posts have gone live. Publishing by hand is not limited."
     },
     {
       "key": "max_approval_queue",
@@ -185,7 +185,7 @@
       "key": "publish_spacing_hours",
       "value": "4",
       "category": "pipeline",
-      "description": "Minimum hours between publishes"
+      "description": "Hours after the last queued post that the console suggests for the next one. Not enforced."
     },
     {
       "key": "approval_ttl_days",
