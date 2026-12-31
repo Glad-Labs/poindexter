@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## [0.169.4](https://github.com/Glad-Labs/poindexter/compare/v0.169.3...v0.169.4) (2026-12-31)
+
+
+### Bug Fixes
+
+* **alerts:** stop failing to delete alert rules Grafana does not have ([#5001](https://github.com/Glad-Labs/poindexter/issues/5001))
+* **cli:** commands that reported success and changed nothing ([#4996](https://github.com/Glad-Labs/poindexter/issues/4996))
+* **deps:** fixed ws in the Cloudflare workers, and two stale overrides removed ([#5006](https://github.com/Glad-Labs/poindexter/issues/5006))
+* **media:** a failed demo-clip recording passed on last week's file ([#5005](https://github.com/Glad-Labs/poindexter/issues/5005))
+* **media:** say what is filling the render GPU when a render waits ([#4999](https://github.com/Glad-Labs/poindexter/issues/4999))
+* **rag:** memory search uses the search settings, including the pinned reranker ([#5008](https://github.com/Glad-Labs/poindexter/issues/5008))
+* **retention:** a dry run that deleted, and alert rules that outlived their row ([#4997](https://github.com/Glad-Labs/poindexter/issues/4997))
+* **security:** check a seed URL's address before fetching it ([#5004](https://github.com/Glad-Labs/poindexter/issues/5004))
+* **settings:** drop seven settings that do nothing, and say what three limits do ([#5009](https://github.com/Glad-Labs/poindexter/issues/5009))
+* **tempo:** keep traces for 30 days, and let a config change reach it ([#4995](https://github.com/Glad-Labs/poindexter/issues/4995))
+
 ## [0.169.3](https://github.com/Glad-Labs/poindexter/compare/v0.169.2...v0.169.3) (2026-12-30)
 
 
