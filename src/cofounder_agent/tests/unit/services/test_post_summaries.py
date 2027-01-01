@@ -110,6 +110,19 @@ async def test_fill_stores_a_summary_and_marks_a_failure(monkeypatch):
     assert "summary_failed_at" in failed[0] and failed[1:] == (2,)
 
 
+@pytest.mark.asyncio
+async def test_a_summary_the_article_no_longer_supports_is_dropped():
+    """2027-01-01: an invented "80-90%" left the article and stayed in the "In brief" box."""
+    pool, conn = _pool([
+        {"id": 1, "slug": "current", "content": POST, "summary": "It runs 70B at 41 tokens per second."},
+        {"id": 2, "slug": "stale", "content": POST, "summary": "Acceptance can reach 80-90%."},
+        {"id": 3, "slug": "long-but-true", "content": POST, "summary": "It runs 70B. " * 60},
+    ])
+    assert await ps.drop_stale_summaries(pool) == ["stale"]
+    conn.execute.assert_awaited_once()
+    assert conn.execute.await_args.args[1:] == (2, "Acceptance can reach 80-90%.")
+
+
 class TestJob:
     @pytest.mark.asyncio
     async def test_off_by_default(self):
@@ -124,11 +137,14 @@ class TestJob:
         from poindexter.services.jobs.generate_post_summaries import GeneratePostSummariesJob
 
         monkeypatch.setattr(ps, "fill_missing_summaries", AsyncMock(return_value={"written": ["a", "b"], "failed": ["c"]}))
+        # "b" got a new summary; "d" could not, and must still lose the old one on the site.
+        monkeypatch.setattr(ps, "drop_stale_summaries", AsyncMock(return_value=["b", "d"]))
         export = AsyncMock(return_value=True)
         monkeypatch.setattr(se, "export_post", export)
         res = await GeneratePostSummariesJob().run(MagicMock(), {"_site_config": _sc(post_summary_enabled="true"), "limit": 3})
-        assert res.changes_made == 2 and res.metrics == {"written": 2, "failed": 1, "exported": 2}
-        assert [c.args[1] for c in export.await_args_list] == ["a", "b"]
+        assert res.changes_made == 3
+        assert res.metrics == {"written": 2, "failed": 1, "exported": 3, "dropped": 2}
+        assert [c.args[1] for c in export.await_args_list] == ["a", "b", "d"]
 
 
 def test_the_export_carries_the_summary():

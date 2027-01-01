@@ -19,6 +19,12 @@ Code checks every summary before it is kept: within
 number in it appears in the post. A summary that fails gets one retry with the
 reason; a second failure leaves the post without one and records when, so it
 is not retried for ``post_summary_retry_days``.
+
+A summary is written once, so editing the article could leave it behind: on
+2027-01-01 a post was corrected to drop an invented "80-90%" and its "In brief"
+box went on stating it. ``drop_stale_summaries`` runs the number check again
+over every published post and removes a summary that no longer passes, so the
+same run writes a new one.
 """
 
 from __future__ import annotations
@@ -40,6 +46,11 @@ def _int(site_config: Any, key: str, default: int) -> int:
         return default
 
 
+def _numbers_missing_from(content: str, summary: str) -> list[str]:
+    in_post = {n.replace(",", "") for n in _NUMBER_RE.findall(content or "")}
+    return [n for n in _NUMBER_RE.findall(summary or "") if n.replace(",", "") not in in_post]
+
+
 def check_summary(summary: str, content: str, *, max_chars: int) -> list[str]:
     """Why ``summary`` cannot be kept for ``content``; empty when it can."""
     text = (summary or "").strip()
@@ -50,8 +61,7 @@ def check_summary(summary: str, content: str, *, max_chars: int) -> list[str]:
         problems.append(f"it is {len(text)} characters; keep it under {max_chars}")
     if _SELF_REFERENCE_RE.search(text):
         problems.append("it talks about the article instead of stating what it found")
-    body_numbers = {n.replace(",", "") for n in _NUMBER_RE.findall(content or "")}
-    invented = [n for n in _NUMBER_RE.findall(text) if n.replace(",", "") not in body_numbers]
+    invented = _numbers_missing_from(content, text)
     if invented:
         problems.append(f"it has numbers the post does not: {', '.join(invented[:5])}")
     return problems
@@ -86,6 +96,36 @@ async def summarize_post(*, title: str, content: str, site_config: Any, pool: An
             + ". Write a new one that fixes this.\n"
         )
     return None
+
+
+async def drop_stale_summaries(pool: Any) -> list[str]:
+    """Remove each summary stating a number its article no longer has.
+
+    Only the number check: a shorter ``post_summary_max_chars`` must not throw
+    away every summary written under the old one. Returns the slugs, which the
+    caller re-exports even when no new summary could be written.
+    """
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, slug, content, metadata->>'summary' AS summary
+              FROM posts
+             WHERE status = 'published' AND COALESCE(metadata->>'summary', '') <> ''
+            """
+        )
+        dropped: list[str] = []
+        for row in rows:
+            missing = _numbers_missing_from(row["content"], row["summary"])
+            if not missing:
+                continue
+            await conn.execute(
+                "UPDATE posts SET metadata = metadata - 'summary' - 'summary_failed_at', updated_at = NOW()"
+                " WHERE id = $1 AND metadata->>'summary' = $2",
+                row["id"], row["summary"],
+            )
+            logger.info("[POST_SUMMARY] dropped for %s: the article no longer says %s", row["slug"], ", ".join(missing[:5]))
+            dropped.append(row["slug"])
+    return dropped
 
 
 async def fill_missing_summaries(pool: Any, *, site_config: Any, limit: int) -> dict[str, Any]:
@@ -135,4 +175,4 @@ async def fill_missing_summaries(pool: Any, *, site_config: Any, limit: int) -> 
     return {"written": written, "failed": failed}
 
 
-__all__ = ["check_summary", "fill_missing_summaries", "summarize_post"]
+__all__ = ["check_summary", "drop_stale_summaries", "fill_missing_summaries", "summarize_post"]
