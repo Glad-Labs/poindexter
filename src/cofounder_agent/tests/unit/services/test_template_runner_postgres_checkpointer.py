@@ -119,6 +119,7 @@ def _resolve_smoke_dsn() -> str | None:
 
 @pytest.mark.unit
 @pytest.mark.integration_db
+@pytest.mark.allow_network  # a throwaway database it creates and drops
 class TestPostgresCheckpointerSmoke:
     """End-to-end: state survives across two TemplateRunner instances.
 

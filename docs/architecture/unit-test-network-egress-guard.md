@@ -17,7 +17,7 @@ An autouse fixture in `tests/unit/conftest.py` patches `socket.socket.connect`,
 `connect_ex`, and `socket.create_connection`. Any unit test that opens a TCP connection
 fails with the test id, the target `host:port`, and what to do about it. It also patches
 `socket.getaddrinfo`, `gethostbyname` and `gethostbyname_ex`, but those refuse only a
-production name (see "Production endpoints outrank the baseline" below). An ordinary lookup,
+production name (see "Production endpoints outrank the marker" below). An ordinary lookup,
 such as an SSRF check resolving `localhost`, is untouched.
 
 **Loopback counts.** `127.0.0.1` _is_ the problem here; the services under test run
@@ -25,10 +25,10 @@ locally. A guard that exempted loopback would exempt the bug.
 
 **AF_UNIX and odd address shapes pass through** — local IPC is not egress.
 
-## Production endpoints outrank the baseline
+## Production endpoints outrank the marker
 
-The baseline below lets a grandfathered file keep opening sockets. It was written as a
-test-hygiene ratchet, and on the operator box that framing hid a production incident. The
+The guard began as test hygiene, with a list of files that were still allowed to open
+sockets. On the operator box that framing hid a production incident. The
 self-hosted CI runners (`poindexter-ci-runner-1/-2`) are containers on the **production**
 compose network (`glad-labs-website_default`). Inside them every compose service name
 resolves to the live container, and `host.docker.internal` reaches the host's Ollama and
@@ -52,8 +52,8 @@ At least **9** found it idle with a model loaded, and it `os._exit`ed: a cold re
 is a CI job whose unload burst is missing from image-gen's access log, with an exit landing
 exactly where the burst should have been.
 
-So the guard refuses these targets for **every** unit test. A baseline entry does not
-cover them, and neither does `@pytest.mark.allow_network`:
+So the guard refuses these targets for **every** unit test. The marker
+`@pytest.mark.allow_network` does not cover them:
 
 - **Names** the compose stack answers to: every service key, `container_name`, `hostname`,
   network alias and `extra_hosts` alias (`host.docker.internal` is one). They are refused at
@@ -67,15 +67,14 @@ from the compose files and the Ollama launch files, never hand-listed, so a side
 protected the day it lands in compose. `TestProductionEndpointsAreDerived` pins the anchors
 and checks that every compose service key made it in, so a parser that stops matching
 cannot disarm the refusal silently. Database ports are deliberately not on the port list.
-Baselined DB tests reach Postgres through `bootstrap.toml` on the host, a separate and
-already-ratcheted concern.
+Tests on `db_pool` create their own database on the host's Postgres, through `bootstrap.toml`.
 
 ### Refusing the name is what makes the host tell the truth
 
 A compose name fails DNS on the host, and a connection that never resolves never reaches
 `socket.connect`. So the old guard saw nothing locally, the code took its "sidecar offline"
 branch, and the test passed. In CI the same name resolved, the connect happened, and the
-test hit production. Seven baselined files egressed **only** in CI for exactly this reason.
+test hit production. Seven exempt files egressed **only** in CI for exactly this reason.
 Refusing at resolution makes both environments fail the same way, at the first call in the
 chain. For compose names, a host run is now a faithful preview of CI.
 
@@ -121,7 +120,7 @@ sidecar (2026-09-25).
 
 The guard judges a connection by the test that is running when it happens. A span processor
 breaks that assumption, because it exports from its own thread on a timer. The test it names
-is whichever one happened to be running. An export during a baselined test goes through. The
+is whichever one happened to be running. An export during an exempt test goes through. The
 flush at interpreter exit runs after every patch has been undone.
 
 On the operator box that sent unit-test spans to the live Langfuse web on `localhost:3010`. A
@@ -175,7 +174,7 @@ Most code this guard watches is best-effort network code inside a broad
 `except Exception` — this repo baselines **108** such handlers. An `Exception` subclass is
 swallowed _by the code under test_, the connection is absorbed, and the test passes green.
 
-This was measured, not reasoned about. With an `AssertionError` base, un-baselining
+This was measured, not reasoned about. With an `AssertionError` base, guarding
 `test_operator_notifier.py` — which really does open TLS to `api.telegram.org` — still
 produced `26 passed`. With `BaseException` the same run produces 5 failures, matching the
 probe's count for that file exactly.
@@ -192,66 +191,25 @@ trap that broke `test_litellm_langfuse_callback` through `importlib.reload`
 
 conftest imports from `_egress_guard`; tests import from `_egress_guard`; one class.
 
-## The baseline, and burning it down
+## No list of exceptions
 
-A full-suite socket probe on 2026-08-13 found **95 tests across 27 files** already opening
-connections. Failing all of them at once is unlandable, so this follows the pattern already
-used by `lint_silent_excepts` (108), `adapter_purity_lint` (69), and `bandit_lint` (36):
-baseline what exists, forbid anything new, let the baseline **only shrink**.
+A full-suite probe on 2026-08-13 found **95 tests in 27 files** opening connections, too many
+to fix at once. They went on a list that could only shrink, and were fixed file by file. The
+last nine files came off on 2027-01-01 and the list was deleted. Of their 27 tests:
 
-`tests/unit/network_egress_baseline.txt` holds `<count> <path>` lines. To burn one down:
+- 19 reached something real, and are stubbed now: the CLI's timeout lookup and the writer's
+  post-similarity lookup (Postgres), the exact-title check (DuckDuckGo), and the notifier's
+  other channel (Telegram's servers, with a fake token).
+- 8 use a server or database they start themselves. Seven carry the marker below and the
+  eighth runs on `db_pool`.
 
-1. Find what the test reaches — run it and read the guard's message, or drop its line from
-   the baseline and let the failure name the target.
-2. Stub the seam the code reaches through. **Patch the first call in the chain, not a
-   fallback** — that mistake is what #3193 was.
-3. Lower the count (or delete the line) and re-run.
+To fix a test the guard stops, **patch the first call in the chain, not a fallback**. That
+mistake is what glad-labs-stack#3193 was. Media feed renders go through
+`poindexter.services.media_feed_rebuild`: stub `rebuild_video_feed` or `rebuild_podcast_feed`
+there, where they are defined, because their callers import them at call time.
 
-What the probe found, by target:
-
-| target                                          | tests |
-| ----------------------------------------------- | ----: |
-| Postgres (`:5432` / `:5433`)                    |    85 |
-| worker API (`:8002`)                            |     5 |
-| external search API                             |     4 |
-| alertmanager, Langfuse                          |     4 |
-| `api.telegram.org`, `raw.githubusercontent.com` |     2 |
-
-The Postgres majority is the real story: most of these want a stubbed pool, not a live DB.
-
-The worker API row was media feed renders. `media_distribute`, `podcast_distribute`
-and `media_approval_service.decide` re-render `/api/podcast/feed.xml` and
-`/api/video/feed.xml` from `internal_api_base_url`, which is `localhost:8002` on
-the operator box, all through the shared `poindexter.services.media_feed_rebuild`
-seam — stub `rebuild_video_feed` or `rebuild_podcast_feed` there, where they are
-defined (the callers import them when they call them, so a patch on the seam
-module is the one they pick up).
-`publish_service` used to make this same call inline from a since-deleted
-fire-and-forget tail (`_upload_media_to_r2_bg`, retired 2026-09-25 as dead
-code — see `docs/architecture/services/publish_service.md`); its tests patched
-`httpx.AsyncClient` directly, but that whole code path no longer exists.
-`test_media_distribute` was burned down on 2026-09-25.
-
-### The baseline is a union, not a snapshot
-
-Host and CI **did not produce the same offenders**. The first CI run of this guard failed on
-7 files that never egressed on the host. They reached the GPU sidecars and Ollama through
-compose names and `host.docker.internal`, and those names do not resolve outside CI. Different environment, different reachable services,
-different code path, different egress.
-
-That split was the production incident above. Those names are now refused in both places,
-so for them the host and CI agree. What still differs is ordinary loopback egress: the host
-has Postgres and the worker API on loopback and the CI runner does not. So regenerating the
-baseline from one environment alone can still produce a file that is wrong in the other.
-**Regenerate from both and take the per-file max.**
-
-Two of those CI-only files were `test_shot_list_renderer.py` and
-`test_hero_vram_choreography.py`, the two "fixed" by glad-labs-stack#3193. That fix closed
-the one seam causing the failure (`_live_free_vram_gb`). The renderer tests still reached
-the network through others, the image-gen hard unload among them, and passed only because
-the values happened to work out. They were the ones hard-unloading production. A targeted
-fix to a failing symptom is not the same as making a test hermetic, which is the argument
-for a guard over case-by-case repair.
+The host and a CI runner can still differ. The host has Postgres and the worker API on
+loopback and the runner does not, so a test can trip the guard in one and not the other.
 
 ## Escape hatch
 
@@ -261,8 +219,12 @@ def test_thing_that_really_needs_a_socket(): ...
 ```
 
 Registered in `pyproject.toml` (the suite runs `--strict-markers`), so it is explicit and
-greppable. Prefer stubbing; a test that genuinely needs a live service belongs in
-`tests/integration/`.
+greppable. It is for a test that starts its own server or throwaway database. A test that
+needs a live service belongs in `tests/integration/`.
+
+A test that uses `db_pool` is exempt without the marker. That fixture creates a database for
+the run, and its pool opens a connection whenever it needs another one, inside whichever test
+is running. Until 2027-01-01 that failed any unlisted test the pool happened to grow in.
 
 ## Why measurement, not review
 

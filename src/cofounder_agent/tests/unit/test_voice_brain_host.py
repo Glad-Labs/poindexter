@@ -190,18 +190,21 @@ def _post(url, token, body):
         return e.code, json.loads(e.read())
 
 
+@pytest.mark.allow_network  # its own server, on loopback
 def test_turn_requires_token(server):
     base, _ = server
     code, _ = _post(f"{base}/turn", None, {"session_id": _UUID, "text": "hi"})
     assert code == 401
 
 
+@pytest.mark.allow_network  # its own server, on loopback
 def test_turn_rejects_wrong_token(server):
     base, _ = server
     code, _ = _post(f"{base}/turn", "wrong-token-value-1234", {"session_id": _UUID, "text": "hi"})
     assert code == 401
 
 
+@pytest.mark.allow_network  # its own server, on loopback
 def test_turn_accepts_right_token(server):
     base, token = server
     code, payload = _post(f"{base}/turn", token, {"session_id": _UUID, "first_turn": True, "text": "hi"})
@@ -209,6 +212,7 @@ def test_turn_accepts_right_token(server):
     assert payload == {"returncode": 0, "stdout": "ok", "stderr": ""}
 
 
+@pytest.mark.allow_network  # its own server, on loopback
 def test_healthz_open_no_token(server):
     base, _ = server
     with urllib.request.urlopen(f"{base}/healthz", timeout=5) as r:

@@ -11,23 +11,18 @@ from __future__ import annotations
 import os
 import socket
 import uuid
-from pathlib import Path
 
 import pytest
 
 from tests.unit._egress_guard import (
-    BASELINE_PATH,
     UnitTestNetworkEgress,
     _published_port,
     _reserves_gpu,
     find_repo_root,
     guard_is_enforcing,
-    load_egress_baseline,
     load_production_endpoints,
 )
 from tests.unit._nonempty import nonempty
-
-BASELINE = BASELINE_PATH
 
 # The raise-behaviour tests below assert the guard FAILS a connect. Under
 # EGRESS_GUARD_MODE=report it deliberately does not — it records and lets the
@@ -43,7 +38,7 @@ enforcing_only = pytest.mark.skipif(
 @enforcing_only
 class TestGuardFires:
     def test_connect_is_refused(self):
-        """socket.socket.connect from a non-baselined test must raise."""
+        """socket.socket.connect from an unmarked test must raise."""
         with pytest.raises(UnitTestNetworkEgress) as ei:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
@@ -82,7 +77,7 @@ class TestSurvivesBroadExcept:
     test would pass green — the guard would be decoration on exactly the paths
     it exists to watch.
 
-    Measured before the fix: un-baselining test_operator_notifier.py, which
+    Measured before the fix: guarding test_operator_notifier.py, which
     really does open TLS to api.telegram.org, still gave `26 passed`. With
     BaseException it correctly gives 5 failures.
     """
@@ -121,39 +116,14 @@ class TestMarkerEscapeHatch:
             pass  # connection refused is the expected real-world outcome
 
 
-class TestBaselineRatchet:
-    def test_baseline_parses(self):
-        allowed = load_egress_baseline()
-        assert allowed, "baseline file should not be empty while burn-down is open"
-        assert all(isinstance(v, int) and v > 0 for v in allowed.values())
-
-    def test_baseline_entries_still_exist(self):
-        """A baselined path that no longer exists means the ratchet is carrying
-        a dead entry — it should have been removed with the file."""
-        root = Path(__file__).resolve().parents[2]
-        missing = [p for p in load_egress_baseline() if not (root / p).exists()]
-        assert not missing, f"baseline references files that no longer exist: {missing}"
-
-    def test_baseline_is_sorted_and_unique(self):
-        """Keeps the burn-down diff readable — one line changes when one file
-        is fixed."""
-        lines = [
-            ln.strip().split(" ", 1)[1]
-            for ln in BASELINE.read_text(encoding="utf-8").splitlines()
-            if ln.strip() and not ln.startswith("#")
-        ]
-        assert lines == sorted(lines), "baseline must stay sorted by path"
-        assert len(lines) == len(set(lines)), "baseline has duplicate paths"
-
-
 # ---------------------------------------------------------------------------
-# Production endpoints: refused for every test, baselined or not
+# Production endpoints: refused for every test, marked or not
 # ---------------------------------------------------------------------------
 #
 # The CI runners sit on the production compose network. Until 2026-09-25 a
-# baselined render test sent ~11 hard /unload calls per CI job to the live
-# image-gen server, because the baseline let its file open any socket. These
-# tests pin that no marker and no baseline entry reaches a production name or
+# exempt render test sent ~11 hard /unload calls per CI job to the live
+# image-gen server, because its file was allowed to open any socket. These
+# tests pin that no marker reaches a production name or
 # a GPU service's port.
 
 PRODUCTION = load_production_endpoints()
@@ -200,8 +170,7 @@ class TestProductionEndpointsAreRefused:
 
 @pytest.mark.allow_network
 class TestEscapeHatchDoesNotCoverProduction:
-    """The marker and a baseline entry feed the same `grandfathered` flag in
-    the conftest guard, so the marker stands in for a baselined file here."""
+    """A marked test may open its own sockets, and still no production one."""
 
     @enforcing_only
     def test_marked_test_cannot_resolve_a_compose_name(self):
@@ -252,7 +221,7 @@ class TestReportModeNeverReachesProduction:
 #
 # The guard judges a connect by the test running when it happens. A span
 # processor exports from its own thread on a timer, so its sends were blamed on
-# whichever test was running, went through whenever that test was baselined,
+# whichever test was running, went through whenever that test was exempt,
 # and the flush at interpreter exit ran after every patch was undone. On the
 # operator box that put test spans on the live Langfuse at :3010 (2026-09-25).
 # conftest.py switches Langfuse tracing off before any import instead; these
@@ -383,7 +352,7 @@ class TestProductionEndpointsAreDerived:
         assert PRODUCTION.is_port(_OLLAMA_PORT), "ollama-primary's OLLAMA_HOST port"
 
     def test_database_ports_are_not_production_ports(self):
-        """Baselined DB tests reach Postgres through bootstrap.toml on the host.
+        """Tests on ``db_pool`` reach Postgres through bootstrap.toml on the host.
         That is a separate, ratcheted concern; the port rule is GPU services only."""
         assert not PRODUCTION.is_port(5432)
         assert not PRODUCTION.is_port(5433)

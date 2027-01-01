@@ -20,6 +20,12 @@ def runner():
     return CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _no_database(monkeypatch):
+    """The edit commands read their HTTP timeout from app_settings first. No database here."""
+    monkeypatch.setattr("asyncpg.connect", AsyncMock(side_effect=OSError("no database in unit tests")))
+
+
 def _fake_client(result):
     """AsyncMock WorkerClient whose json_or_raise yields ``result``."""
     client = AsyncMock()

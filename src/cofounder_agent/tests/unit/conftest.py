@@ -647,7 +647,7 @@ def _isolate_ollama_model_arch_probe(request):
     against ``ollama_base_url`` — defaulting to
     ``http://host.docker.internal:11434``.
 
-    This is the seam that made the egress baseline environment-dependent, and
+    This is the seam that made egress depend on the environment, and
     the mechanism is worth stating because it also limits what a host-only
     measurement can see: on the host that hostname fails **DNS**, and a
     connection that never resolves never reaches ``socket.connect``, so the
@@ -1242,25 +1242,22 @@ def repo_root() -> Path:
 # and failed at ~4.5GB — read as flakiness for weeks, blocked a PR, and cost a
 # full debugging session (glad-labs-stack#3193).
 #
-# WHY A RATCHET, NOT A BAN. A full-suite probe on 2026-08-13 found 95 such
-# tests across 27 files. Failing them all at once would be unlandable, so this
-# follows the house pattern already used by lint_silent_excepts /
-# adapter_purity_lint / bandit_lint: baseline what exists, forbid anything new,
-# and let the baseline only shrink. Burn-down is per-file — stub the seam, then
-# lower the count in network_egress_baseline.txt.
+# WHY THERE IS NO LIST OF EXCEPTIONS. There was one: a probe on 2026-08-13 found
+# 95 such tests in 27 files, and they were fixed file by file until it was empty
+# on 2027-01-01. A test that runs its own server says so with the marker below.
 #
 # WHY LOOPBACK COUNTS. 127.0.0.1 is the whole problem here; the services under
 # test run locally. A guard that allowed loopback would allow the exact
 # coupling this exists to stop.
 #
-# WHY SOME TARGETS OUTRANK THE BASELINE. The CI runners are containers on the
-# PRODUCTION compose network, so a compose service name is the live sidecar. A
-# baselined render test hard-unloaded the real image-gen server ~11 times per
+# WHY SOME TARGETS OUTRANK THE MARKER. The CI runners are containers on the
+# PRODUCTION compose network, so a compose service name is the live sidecar. An
+# exempt render test hard-unloaded the real image-gen server ~11 times per
 # CI job until 2026-09-25, and made it exit at least 9 times in 30 days. Those
 # names, and the GPU services' host ports, are refused for every test: see
 # "Production endpoints" in tests/unit/_egress_guard.py.
 
-# The exception + baseline loader live in tests/unit/_egress_guard.py, NOT here:
+# The exception lives in tests/unit/_egress_guard.py, NOT here:
 # pytest imports a conftest under its own module name, so `from
 # tests.unit.conftest import UnitTestNetworkEgress` in a test yields a SECOND
 # class object and `pytest.raises` silently misses. Same dual-identity trap as
@@ -1270,38 +1267,37 @@ from tests.unit._egress_guard import (  # noqa: E402
     UnitTestNetworkEgress,
     display_host,
     guard_is_enforcing,
-    load_egress_baseline,
     load_production_endpoints,
     production_refusal_message,
     record_egress,
     report_sink,
 )
 
-_EGRESS_ALLOWED = load_egress_baseline()
 _PRODUCTION = load_production_endpoints()
 
 
 @pytest.fixture(autouse=True)
 def _no_network_egress(request, monkeypatch):
-    """Fail a unit test that opens a socket, unless its file is baselined.
+    """Fail a unit test that opens a socket.
 
     Escape hatch for a test that must genuinely talk to a socket (e.g. one
     exercising a real local server it started itself):
 
         @pytest.mark.allow_network
 
-    Neither the baseline nor the marker covers a PRODUCTION endpoint (a compose
+    A test that uses ``db_pool`` is exempt too. Its database is created for the
+    run, and the pool opens connections whenever it needs another one, which can
+    fall inside any test.
+
+    The marker does not cover a PRODUCTION endpoint (a compose
     service name, or a GPU service's host port). Those are refused for every
     test, at name resolution as well as at connect.
     """
     import socket
 
-    node_path = request.node.nodeid.split("::")[0]
-    # Report mode deliberately IGNORES the baseline and the marker: a harvest
-    # wants every offender, including the ones already known, or a regenerated
-    # baseline would silently drop everything currently on it.
-    grandfathered = guard_is_enforcing() and bool(
-        request.node.get_closest_marker("allow_network") or node_path in _EGRESS_ALLOWED
+    # Report mode ignores both exemptions: a harvest wants every connection.
+    exempt = guard_is_enforcing() and bool(
+        request.node.get_closest_marker("allow_network") or "db_pool" in request.fixturenames
     )
 
     real_connect = socket.socket.connect
@@ -1332,7 +1328,7 @@ def _no_network_egress(request, monkeypatch):
         host, port = addr[0], addr[1]
         if _PRODUCTION.is_host(host) or _PRODUCTION.is_port(port):
             _refuse_production(host, port, at_resolution=False)
-        if grandfathered:
+        if exempt:
             return
         if not guard_is_enforcing():
             # Report mode: record and let the connection proceed, so a whole CI

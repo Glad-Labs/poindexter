@@ -20,21 +20,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-BASELINE_PATH = Path(__file__).parent / "network_egress_baseline.txt"
-
 # Report mode prints offenders instead of failing them.
 #
 # WHY IT EXISTS: CI runs unit tests as ~13 separate per-directory pytest steps,
 # and a failing step halts the job — so enforcing reveals only the FIRST step's
-# offenders, and each fix uncovers the next layer. Regenerating the baseline by
-# iterating through that is a guessing loop. In report mode every step runs to
-# completion and prints its egress, so one CI run yields the whole list.
+# offenders, and each fix uncovers the next layer. In report mode every step runs
+# to completion and prints its egress, so one CI run yields the whole list.
 #
 #     EGRESS_GUARD_MODE=report pytest tests/unit/...
 #
-# grep the output for EGRESS_REPORT_PREFIX to rebuild the baseline. Remember the
-# result is per-environment — merge host and CI, per-file max (see the baseline
-# file header).
+# grep the output for EGRESS_REPORT_PREFIX. The result is per environment: the
+# host has Postgres and the worker API on loopback and a CI runner does not.
 EGRESS_REPORT_PREFIX = "[egress-guard] EGRESS"
 
 
@@ -73,7 +69,7 @@ class UnitTestNetworkEgress(BaseException):
     the connection attempt is absorbed, and the test passes green — a guard that
     cannot fail on the paths it most needs to watch.
 
-    Measured: with an ``AssertionError`` base, un-baselining
+    Measured: with an ``AssertionError`` base, guarding
     ``test_operator_notifier.py`` (which really does open a TLS connection to
     api.telegram.org) still produced ``26 passed``. Changing the base to
     ``BaseException`` made it fail, correctly, on the connect.
@@ -83,39 +79,14 @@ class UnitTestNetworkEgress(BaseException):
     """
 
 
-def load_egress_baseline(path: Path | None = None) -> dict[str, int]:
-    """Parse ``<count> <path>`` lines. Blank lines and ``#`` comments ignored.
-
-    Returns ``{repo_relative_test_path: allowed_test_count}``. A malformed
-    count is skipped rather than raising: a corrupt baseline must not take the
-    whole suite down, and the guard failing OPEN here is the safe direction —
-    it re-blocks whatever the bad line was trying to allow.
-    """
-    target = path or BASELINE_PATH
-    allowed: dict[str, int] = {}
-    if not target.exists():
-        return allowed
-    for raw in target.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        count, _, rel = line.partition(" ")
-        try:
-            allowed[rel.strip()] = int(count)
-        except ValueError:
-            continue
-    return allowed
-
-
 # ---------------------------------------------------------------------------
-# Production endpoints: refused for EVERY unit test, baselined or not
+# Production endpoints: refused for EVERY unit test, marked or not
 # ---------------------------------------------------------------------------
 #
-# The baseline above lets a grandfathered file keep opening sockets, and it was
-# written as a test-hygiene ratchet. On the operator box it is more than that.
+# The guard began as test hygiene. On the operator box it is more than that.
 # The self-hosted CI runners (poindexter-ci-runner-*) are containers on the
 # PRODUCTION compose network, so every compose service name resolves to the
-# live container. A baselined render test sent `POST /unload {"hard": true}` to
+# live container. A render test that was exempt then sent `POST /unload {"hard": true}` to
 # the real image-gen server about 11 times per CI job: 6,850 hard unloads in the
 # 30 days to 2026-09-25, 106 of them declined only because a render happened to
 # be in flight, and at least 9 that found image-gen idle with a model loaded and
@@ -123,14 +94,13 @@ def load_egress_baseline(path: Path | None = None) -> dict[str, int]:
 # server, ~1,400 hard unloads to wan, and keep_alive:0 evictions to the host
 # Ollama the pipeline was writing with.
 #
-# So these targets are refused for every unit test. A baseline entry does not
-# cover them, and neither does @pytest.mark.allow_network:
+# So these targets are refused for every unit test, and
+# @pytest.mark.allow_network does not cover them:
 #
 # * NAMES the compose stack answers to: each service key, container_name,
 #   hostname, network alias and extra_hosts alias (host.docker.internal is one).
-#   They are refused at name resolution. That also closes the host/CI split the
-#   baseline header describes: on the host these names do not resolve at all,
-#   so a test used to pass there and reach production in CI. Now it fails the
+#   They are refused at name resolution. That also closes a host/CI split:
+#   on the host these names do not resolve at all, so a test used to pass there and reach production in CI. Now it fails the
 #   same way in both places.
 # * PORTS of every GPU service as the operator box publishes them: the
 #   published port of each compose service that reserves a GPU, and the port of
@@ -281,7 +251,7 @@ def _normalize_host(host: object) -> str:
 
 @dataclass(frozen=True)
 class ProductionEndpoints:
-    """What a unit test may never reach, whatever the baseline says."""
+    """What a unit test may never reach, whatever its marker says."""
 
     hostnames: frozenset[str]
     ports: frozenset[int]
@@ -320,7 +290,7 @@ def load_production_endpoints(repo_root: Path | None = None) -> ProductionEndpoi
 
 
 def production_refusal_message(nodeid: str, host: object, port: object) -> str:
-    """Why this egress is fatal even for a baselined or @allow_network test."""
+    """Why this egress is fatal even for an @allow_network test."""
     return (
         f"{nodeid} tried to reach {display_host(host)}:{port}, a PRODUCTION endpoint.\n"
         "The self-hosted CI runners sit on the live compose network, so this "
@@ -328,7 +298,7 @@ def production_refusal_message(nodeid: str, host: object, port: object) -> str:
         "operator box the same port is the live server. A POST /unload from a "
         "unit test hard-unloads the real image-gen server; that happened about "
         "11 times per CI job until 2026-09-25.\n"
-        "network_egress_baseline.txt and @pytest.mark.allow_network do NOT "
+        "@pytest.mark.allow_network does NOT "
         "cover production endpoints. Stub the seam the code reaches through: "
         "the GPU reclaim rungs via tests.unit._gpu_isolation.inert_reclaim_rungs(), "
         "TTS via synthesize_speech, Prometheus reads via the function that "

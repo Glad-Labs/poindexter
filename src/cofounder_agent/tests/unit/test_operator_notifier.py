@@ -105,6 +105,9 @@ class TestSeverityRouting:
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "FAKE-BOT-TOKEN")
         monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
         monkeypatch.setenv("DISCORD_OPS_WEBHOOK_URL", "https://example.invalid/webhook")
+        # Each test swaps in a spy for the channel it is about. Nothing may send.
+        monkeypatch.setattr(operator_notifier, "_try_telegram", lambda _text: (False, "stubbed"))
+        monkeypatch.setattr(operator_notifier, "_try_discord", lambda _text: (False, "stubbed"))
         return tmp_path
 
     @pytest.mark.parametrize("severity", ["info", "warning"])

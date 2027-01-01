@@ -145,6 +145,11 @@ class _GetTaskRaisingDB:
 async def test_collect_research_context_emits_finding_when_task_read_fails(
     monkeypatch,
 ):
+    async def _no_rag(*_args, **_kwargs):
+        return None
+
+    # The post-similarity lookup opens its own database connection.
+    monkeypatch.setattr("poindexter.services.research_context.build_rag_context", _no_rag)
     calls = _capture(monkeypatch)
     stage = GenerateContentStage()
 

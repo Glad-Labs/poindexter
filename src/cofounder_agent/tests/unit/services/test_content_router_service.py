@@ -525,6 +525,15 @@ class TestParseModelPreferences:
 class TestCheckTitleOriginality:
     """Tests for title originality checking via web search."""
 
+    @pytest.fixture(autouse=True)
+    def _no_exact_title_lookup(self, monkeypatch):
+        """The check asks DuckDuckGo twice: through WebResearcher, which each
+        test mocks, and directly for the exact title."""
+        monkeypatch.setattr(
+            "poindexter.services.title_originality_external._fetch_ddg_html",
+            AsyncMock(return_value=(None, "offline")),
+        )
+
     @pytest.mark.asyncio
     async def test_original_title_passes(self):
         """Title with no web matches should be marked original."""

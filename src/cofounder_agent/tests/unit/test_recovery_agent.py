@@ -367,6 +367,7 @@ def _get(host_port: tuple[str, int], path: str = "/healthz", timeout: float = 5.
         return b"".join(chunks)
 
 
+@pytest.mark.allow_network  # its own server, on loopback
 def test_silent_connection_is_dropped_after_timeout(running_server):
     """A client that connects and sends nothing must be dropped, not held forever.
 
@@ -386,6 +387,7 @@ def test_silent_connection_is_dropped_after_timeout(running_server):
         assert elapsed < 3.0
 
 
+@pytest.mark.allow_network  # its own server, on loopback
 def test_fresh_request_succeeds_while_another_connection_is_silent(running_server):
     """A hung connection must not block a concurrent, well-formed request.
 

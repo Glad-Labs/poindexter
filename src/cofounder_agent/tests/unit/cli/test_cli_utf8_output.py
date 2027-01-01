@@ -92,6 +92,11 @@ class TestRebuildImagesSurvivesLegacyCodepage:
     """The exact reported repro: ``poindexter tasks rebuild-images <id>`` on a
     plain (non-UTF-8) Windows console."""
 
+    @pytest.fixture(autouse=True)
+    def _no_database(self, monkeypatch):
+        """The edit commands read their HTTP timeout from app_settings first. No database here."""
+        monkeypatch.setattr("asyncpg.connect", AsyncMock(side_effect=OSError("no database in unit tests")))
+
     def test_success_message_does_not_crash_on_cp1252_console(self, monkeypatch):
         monkeypatch.setattr("poindexter.cli._bootstrap.ensure_secret_key", lambda: None)
         client = _fake_client(
