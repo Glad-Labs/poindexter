@@ -564,6 +564,9 @@ _DEFAULT_UNIT_EXPANSIONS: dict[str, str] = {
     "tok/s": "tokens per second",
     "t/s": "tokens per second",
     "ms": "milliseconds",
+    "°C/W": "degrees Celsius per watt",
+    "°C": "degrees Celsius",
+    "°F": "degrees Fahrenheit",
 }
 
 
@@ -592,10 +595,15 @@ def _normalize_numbers_for_speech(text: str, *, site_config: "SiteConfig | None"
         return text
     text = _THOUSANDS_COMMA_RE.sub("", text)
     text = _PERCENT_AFTER_DIGIT_RE.sub(" percent", text)
-    for written, spoken in _get_unit_expansions(site_config=site_config).items():
+    # Longest first, whatever order the setting lists them in: "°C" before
+    # "°C/W" would leave "degrees Celsius/W".
+    units = _get_unit_expansions(site_config=site_config)
+    for written, spoken in sorted(units.items(), key=lambda kv: -len(kv[0])):
         esc = re.escape(written)
         if "/" in written:
-            # A slash unit ("tok/s") is unambiguous wherever it appears.
+            # A slash unit ("tok/s") is unambiguous wherever it appears,
+            # including glued to its number ("936GB/s", "0.0079°C/W").
+            text = re.sub(rf"(?<=\d)\s*{esc}(?![\w/])", f" {spoken}", text)
             text = re.sub(rf"(?<![\w/]){esc}(?![\w/])", spoken, text)
         else:
             # A bare abbreviation ("ms") only after a number — "Ms. Smith"

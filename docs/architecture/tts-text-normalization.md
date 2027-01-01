@@ -84,7 +84,7 @@ Rules, all speech-boundary only (stored scripts keep the written forms):
 - **Thousands commas** between digit groups are dropped (`2,218` → `2218`). List commas
   (`1, 2, 3`) have a space and are untouched.
 - **Units after a digit** expand via `tts_unit_expansions` (JSON, written → spoken; default
-  `tok/s`, `t/s`, `ms`). A bare abbreviation fires only after a number — `Ms. Smith` and
+  `tok/s`, `t/s`, `ms`, `°C/W`, `°C`, `°F`), longest unit first. A bare abbreviation fires only after a number — `Ms. Smith` and
   "the ms server" are not units — while a slash unit fires anywhere as a whole token
   (`km/h` is not in the map and is left alone).
 - **Percent after a digit** is spoken ("55.4 percent").

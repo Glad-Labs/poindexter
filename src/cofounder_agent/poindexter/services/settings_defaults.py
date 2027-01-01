@@ -4524,7 +4524,7 @@ DEFAULTS: dict[str, str] = {
     # units anywhere as whole tokens. Percent after a digit is always
     # spoken and thousands commas dropped while the switch is on.
     'tts_number_normalization_enabled': 'true',
-    'tts_unit_expansions': '{"tok/s": "tokens per second", "t/s": "tokens per second", "ms": "milliseconds"}',
+    'tts_unit_expansions': '{"tok/s": "tokens per second", "t/s": "tokens per second", "ms": "milliseconds", "°C/W": "degrees Celsius per watt", "°C": "degrees Celsius", "°F": "degrees Fahrenheit"}',
     'tts_strip_quotes': 'true',
     # Numbers as words at the TTS boundary: digit forms read right in every
     # probe yet the rendered narration still said "2036.7" for 236.7 and

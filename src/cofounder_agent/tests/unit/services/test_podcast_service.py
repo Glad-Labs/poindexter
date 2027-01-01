@@ -1977,6 +1977,28 @@ class TestNumbersUnitsQuotesAtTheBoundary:
         assert "1000000 users" in out
         assert "1, 2, 3" in out
 
+    def test_degree_units_are_spoken(self):
+        # "0.0079°C/W" was voiced as "0.007, 9G CCHW" (news Short, 2026-12-30).
+        out = _normalize_for_speech("It claims 0.0079°C/W at 52 °C, or 125°F.", site_config=_pron_sc_digits())
+        assert "0.0079 degrees Celsius per watt" in out.replace("  ", " ")
+        assert "52 degrees Celsius," in out
+        assert "125 degrees Fahrenheit" in out
+        assert "°" not in out
+
+    def test_longer_unit_wins_whatever_order_the_setting_lists(self):
+        import json
+
+        sc = _pron_sc_digits()
+        sc._config["tts_unit_expansions"] = json.dumps(  # noqa: SLF001 — test seam
+            {"°C": "degrees Celsius", "°C/W": "degrees Celsius per watt"}
+        )
+        out = _normalize_for_speech("It claims 0.0079°C/W.", site_config=sc)
+        assert "degrees Celsius per watt" in out
+
+    def test_slash_unit_glued_to_its_number_is_spoken(self):
+        out = _normalize_for_speech("It decodes at 236.7tok/s.", site_config=_pron_sc_digits())
+        assert "236.7 tokens per second" in out
+
     def test_bare_unit_only_fires_after_a_digit(self):
         out = _normalize_for_speech("Ms. Smith waited 40 ms for the ms server.", site_config=_pron_sc_digits())
         assert out.startswith("Ms. Smith")
