@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.169.5](https://github.com/Glad-Labs/poindexter/compare/v0.169.4...v0.169.5) (2027-01-01)
+
+
+### Bug Fixes
+
+* **tts:** say degree units, and units written against their number ([#5015](https://github.com/Glad-Labs/poindexter/issues/5015))
+
 ## [0.169.4](https://github.com/Glad-Labs/poindexter/compare/v0.169.3...v0.169.4) (2026-12-31)
 
 

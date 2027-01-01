@@ -516,7 +516,7 @@ wheels = [
 
 [[package]]
 name = "poindexter-mcp"
-version = "0.169.4"
+version = "0.169.5"
 source = { editable = "." }
 dependencies = [
     { name = "aiolimiter" },
