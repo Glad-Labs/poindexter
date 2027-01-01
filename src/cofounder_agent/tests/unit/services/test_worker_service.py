@@ -1,5 +1,7 @@
 """Tests for worker_service."""
 
+import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -261,13 +263,13 @@ class TestHangWatchdog:
         )
 
     def test_hang_dump_seconds_default(self, service):
-        assert service._hang_dump_seconds() == 300.0
+        assert service._hang_dump_seconds() == 15.0
 
     def test_hang_dump_seconds_from_setting(self):
         assert self._service_with_setting("120")._hang_dump_seconds() == 120.0
 
     def test_hang_dump_seconds_bad_value_falls_back(self):
-        assert self._service_with_setting("not-a-number")._hang_dump_seconds() == 300.0
+        assert self._service_with_setting("not-a-number")._hang_dump_seconds() == 15.0
 
     def test_arm_schedules_dump(self, service):
         with patch("poindexter.services.worker_service.faulthandler") as fh:
@@ -275,7 +277,7 @@ class TestHangWatchdog:
             service._arm_hang_watchdog()
         fh.enable.assert_called_once()
         fh.dump_traceback_later.assert_called_once()
-        assert fh.dump_traceback_later.call_args.args[0] == 300.0
+        assert fh.dump_traceback_later.call_args.args[0] == 15.0
 
     def test_arm_disabled_when_zero(self):
         svc = self._service_with_setting("0")
@@ -295,3 +297,63 @@ class TestHangWatchdog:
         with patch("poindexter.services.worker_service.faulthandler") as fh:
             service._disarm_hang_watchdog()
         fh.cancel_dump_traceback_later.assert_called_once()
+
+    async def _watch_while(self, svc, work) -> list[dict]:
+        """Run the stall watch for real, at a fast tick, while ``work`` runs."""
+        found: list[dict] = []
+        svc._running = True
+        with (
+            patch("poindexter.services.worker_service.faulthandler"),
+            patch("poindexter.services.worker_service.STALL_CHECK_INTERVAL", 0.01),
+            patch(
+                "poindexter.services.worker_service.emit_finding",
+                side_effect=lambda **kw: found.append(kw),
+            ),
+        ):
+            watch = asyncio.create_task(svc._stall_watch_loop())
+            await asyncio.sleep(0.03)
+            await work()
+            await asyncio.sleep(0.03)
+            svc._running = False
+            await watch
+        return found
+
+    async def test_work_that_holds_the_loop_is_reported_once_it_ends(self):
+        async def hog():
+            time.sleep(0.3)
+
+        found = await self._watch_while(self._service_with_setting("0.2"), hog)
+
+        assert [f["kind"] for f in found] == ["worker_stalled"]
+        assert 0.2 <= found[0]["extra"]["seconds"] < 5
+
+    async def test_the_same_work_in_a_thread_is_not_a_stall(self):
+        async def threaded():
+            await asyncio.to_thread(time.sleep, 0.3)
+
+        assert await self._watch_while(self._service_with_setting("0.2"), threaded) == []
+
+    async def test_zero_turns_the_report_off(self):
+        async def hog():
+            time.sleep(0.1)
+
+        assert await self._watch_while(self._service_with_setting("0"), hog) == []
+
+    async def test_the_watch_starts_with_the_heartbeat(self, service):
+        """A detector nobody starts reports nothing."""
+        started: list[str] = []
+
+        async def _heartbeat():
+            started.append("heartbeat")
+
+        async def _watch():
+            started.append("watch")
+
+        with (
+            patch.object(service, "_heartbeat_loop", _heartbeat),
+            patch.object(service, "_stall_watch_loop", _watch),
+        ):
+            await service.start_heartbeat()
+            await asyncio.sleep(0)
+
+        assert sorted(started) == ["heartbeat", "watch"]

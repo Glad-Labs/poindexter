@@ -5709,6 +5709,11 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.topic_self_referential.fallback': 'log_only',
     'findings.topic_self_referential.cooldown_minutes': '360',
     'findings.topic_self_referential.min_severity': 'warn',
+    # Something held the worker's event loop past worker_hang_dump_seconds.
+    'findings.worker_stalled.delivery': 'discord',
+    'findings.worker_stalled.fallback': 'log_only',
+    'findings.worker_stalled.cooldown_minutes': '60',
+    'findings.worker_stalled.min_severity': 'warn',
     # Ranking degrade (#926) — when the LLM final-score response is unusable,
     # the batch is ranked by raw embedding cosine instead of by judgement. The
     # batch still forms and looks normal, so this needs a channel or it stays
@@ -7148,7 +7153,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'slow_query_threshold_ms': '100',
     # Misc operational windows/toggles.
     'operational_metrics_window_hours': '24',
-    'worker_hang_dump_seconds': '300',
+    # A frozen event loop for this long prints its stacks and is reported
+    # (finding worker_stalled). 0 turns both off.
+    'worker_hang_dump_seconds': '15',
     'sentry_debug_logging': 'false',
     'oauth_dcr_enabled': 'false',
     # Days a browser-signed-in client (the claude.ai connector) stays signed in
@@ -8349,6 +8356,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.topic_gap.delivery': {'value_type': 'string'},
     'findings.topic_gap.fallback': {'value_type': 'string'},
     'findings.topic_rank_degraded.cooldown_minutes': {'value_type': 'integer'},
+    'findings.worker_stalled.cooldown_minutes': {'value_type': 'integer'},
+    'findings.worker_stalled.delivery': {'value_type': 'string'},
+    'findings.worker_stalled.fallback': {'value_type': 'string'},
+    'findings.worker_stalled.min_severity': {'value_type': 'string'},
     'findings.topic_scope_check_failed.cooldown_minutes': {'value_type': 'integer'},
     'findings.topic_scope_check_failed.delivery': {'value_type': 'string'},
     'findings.topic_scope_check_failed.fallback': {'value_type': 'string'},
