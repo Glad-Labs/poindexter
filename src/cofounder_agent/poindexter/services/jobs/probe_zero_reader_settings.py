@@ -7,44 +7,38 @@ This probe runs the inverse query every 6h: keys whose ``last_read_at`` is
 still NULL, that have existed longer than a grace window — orphan candidates
 the operator can review and retire.
 
+Only keys CI can't vouch for are reported. ``last_read_at`` misses raw SQL, the
+brain and anything that never flushes, so on 2027-01-01 it was NULL on 1,183 old
+keys of which the code named all but a few. The report then listed the 50 oldest
+of them every time and gave 50, its own cap, as the count. Two filters fix that:
+
+- A key a seed file defines is skipped. ``scripts/ci/settings_unread_seed_lint.py``
+  fails the PR when nothing in the repository reads one.
+- A key the installed package names is skipped
+  (``services/settings_key_references.py``).
+
+What is left was written to the database by hand, or by code that is gone.
+
 It emits ONE advisory ``settings_zero_reader_keys`` finding (severity ``warn``)
-with a stable ``dedup_key`` so the alert dispatcher collapses repeated fires
-into a single Discord page until the situation changes. The live list also
-renders on the Integrations & Admin Grafana board.
+with a stable ``dedup_key``, so the alert dispatcher collapses repeated fires.
+ADVISORY, not authoritative: a shell script or a dashboard can read a key this
+package never names, so check one before deleting it. The "Settings Lifecycle"
+panel on the Integrations & Admin board still lists every key with no stamp.
 
-ADVISORY, not authoritative. ``last_read_at`` is stamped when code reads a key
-it names: ``SiteConfig.get``/``require`` and, through the shared
-``services.settings_read_sink``, ``SettingsService.get``,
-``DatabaseService.get_setting_value`` and the raw-SQL helpers that call
-``record_read`` (poindexter#756). The processes that make those reads flush
-them: the worker (``FlushSettingsReadTelemetryJob``, every minute), each Prefect
-content-flow run (since 2026-09-28; before that no pipeline read was stamped),
-each ``poindexter`` CLI command, each auto-embed pass, and every script and
-voice agent that loads a ``SiteConfig`` (all since the change that added
-``scripts/ci/settings_read_flush_lint.py``, which now makes every new
-SiteConfig flush or say why not). A key read EXCLUSIVELY via a path none of
-that covers still shows up here: raw SQL that skips ``record_read`` (e.g.
-``findings_alert_router`` reading the ``findings.*`` policies), a
-``SiteConfig.all()`` snapshot filtered in code (``persona_service`` reads the
-``persona.<slug>.*`` keys that way), or a process that never flushes (the brain
-daemon's own asyncpg reads, the MCP server). The finding body says as much;
-verify each key before retiring it.
-
-The inverse no longer happens: a person or an agent looking a key up does not
-count as a read. The settings-admin surfaces (``/api/settings/{key}`` behind
-``poindexter settings get``, the console and the MCP ``set_setting`` tool; the
-MCP and console-chat ``get_setting`` tools) stopped recording on 2026-09-28.
-Before then a single ``settings get`` stamped the key it looked at, and since
-this probe lists only never-stamped keys, that hid a real orphan for good.
-Migration ``20260928_141858`` cleared the stamps those lookups left.
+Looking a key up by hand is not a read: the settings-admin surfaces stopped
+recording on 2026-09-28. See ``docs/architecture/services/site_config.md``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 
+import poindexter
 from poindexter.plugins.job import JobResult
+from poindexter.services.settings_key_references import package_sources, scan, seeded_keys
 from poindexter.utils.exception_format import describe_exception
 from poindexter.utils.findings import emit_finding
 
@@ -70,8 +64,22 @@ _ORPHAN_QUERY = """
       AND COALESCE(deprecated, false) = false
       AND created_at < NOW() - ($1 * INTERVAL '1 day')
     ORDER BY created_at ASC
-    LIMIT $2
 """
+
+
+def _keys_nothing_names(keys: list[str]) -> set[str]:
+    """Those of *keys* no seed file defines and no package source names.
+
+    Parses the whole package, about 2 s of CPU, so the job runs it in a thread.
+    """
+    package = Path(poindexter.__file__).resolve().parent
+    unseeded = set(keys) - seeded_keys(package)
+    if not unseeded:
+        return set()
+    references = scan(package_sources(package))
+    if references.files == 0:
+        raise RuntimeError(f"no Python source under {package}")
+    return {k for k in unseeded if not references.names(k)}
 
 
 def _cfg_bool(site_config: Any, key: str, default: bool) -> bool:
@@ -89,25 +97,22 @@ def _format_created(value: Any) -> str:
         return "unknown"
 
 
-def _build_body(rows: list[dict[str, Any]], grace_days: int) -> str:
+def _build_body(rows: list[dict[str, Any]], grace_days: int, limit: int) -> str:
     lines = [
-        f"{len(rows)} app_settings key(s) have a NULL `last_read_at` and have "
-        f"existed for more than {grace_days} day(s): no read of them has been "
-        "recorded by the worker, a pipeline run, a CLI command, auto-embed or a script.",
+        f"{len(rows)} app_settings key(s) older than {grace_days} day(s) have never been "
+        "read, are in no seed file, and are not named anywhere in the installed code.",
         "",
-        "**Advisory only.** A key also appears here if it is read EXCLUSIVELY "
-        "via a path read-telemetry cannot see — raw SQL, a `SiteConfig.all()` "
-        "snapshot, or a process that never flushes its reads (the brain "
-        "daemon, the MCP server). Looking a key up with `poindexter settings get` "
-        "does not count as a read. Verify each is truly unused before "
-        "retiring it.",
+        "**Advisory only.** A shell script or a dashboard can still read one. "
+        "Check each before deleting it.",
         "",
     ]
-    for r in rows:
+    for r in rows[:limit]:
         lines.append(
             f"- `{r['key']}` (category: {r.get('category') or 'general'}, "
             f"created {_format_created(r.get('created_at'))})"
         )
+    if len(rows) > limit:
+        lines.append(f"- and {len(rows) - limit} more")
     return "\n".join(lines)
 
 
@@ -135,15 +140,24 @@ class ProbeZeroReaderSettingsJob:
 
         try:
             async with pool.acquire() as conn:
-                rows = [dict(r) for r in await conn.fetch(_ORPHAN_QUERY, grace_days, limit)]
+                unread = [dict(r) for r in await conn.fetch(_ORPHAN_QUERY, grace_days)]
         except Exception as e:  # noqa: BLE001 — a probe must never crash a cycle
             logger.warning("[probe_zero_reader_settings] query failed: %s", describe_exception(e))
             return JobResult(ok=False, detail=f"query failed: {describe_exception(e)}", changes_made=0)
 
+        try:
+            orphans = await asyncio.to_thread(_keys_nothing_names, [r["key"] for r in unread])
+        except Exception as e:  # noqa: BLE001 — a probe must never crash a cycle
+            logger.warning("[probe_zero_reader_settings] code scan failed: %s", describe_exception(e))
+            return JobResult(
+                ok=False, detail=f"code scan failed: {describe_exception(e)}", changes_made=0
+            )
+        rows = [r for r in unread if r["key"] in orphans]
+
         if not rows:
             return JobResult(
                 ok=True,
-                detail="no zero-reader keys above the grace window",
+                detail=f"{len(unread)} key(s) without a read stamp, all accounted for",
                 changes_made=0,
             )
 
@@ -151,11 +165,11 @@ class ProbeZeroReaderSettingsJob:
         emit_finding(
             source="zero_reader_settings_probe",
             kind=_FINDING_KIND,
-            title=f"{len(keys)} app_settings key(s) never read",
-            body=_build_body(rows, grace_days),
+            title=f"{len(keys)} app_settings key(s) nothing reads",
+            body=_build_body(rows, grace_days, limit),
             severity="warn",
             dedup_key=_FINDING_KIND,
-            extra={"count": len(keys), "keys": keys},
+            extra={"count": len(keys), "keys": keys[:limit]},
         )
         logger.info(
             "[probe_zero_reader_settings] emitted finding for %d zero-reader key(s)",

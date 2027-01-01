@@ -41,8 +41,8 @@ class MorningBriefJob:
     name = "morning_brief"
     description = "Daily morning brief — Discord digest + Telegram ping on overnight criticals"
     # 0 7 * * * = 07:00 operator-local (services/clock.py resolves the scheduler
-    # timezone from app_settings.operator_timezone). Fires 7am in the operator's
-    # zone; the informational morning_brief_hour_local key mirrors the hour.
+    # timezone from app_settings.operator_timezone). To move it, change the
+    # schedule in the plugin.job.morning_brief row.
     schedule = "0 7 * * *"
     idempotent = True
 

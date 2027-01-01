@@ -349,18 +349,21 @@ excused.
 ### The orphan probe
 
 **`ProbeZeroReaderSettingsJob`** (`services/jobs/probe_zero_reader_settings.py`,
-every 6h) is the inverse query: non-secret, non-deprecated keys whose
+every 6h) starts from the non-secret, non-deprecated keys whose
 `last_read_at` is still NULL more than `settings_zero_reader_grace_days`
-(default 30) days after `created_at` are emitted as one advisory
-`settings_zero_reader_keys` finding (severity `warn`, stable
-`dedup_key`) routed to Discord ops via
-`findings.settings_zero_reader_keys.delivery`. The grace window
-self-suppresses on fresh installs and gives newly-seeded keys time to be
-read. The live list also renders on the **Integrations & Admin** Grafana
-board ("Settings Lifecycle — Orphan Candidates").
+(default 30) days after `created_at`. It drops every key a seed file defines
+and every key the installed code names, and emits what is left as one advisory
+`settings_zero_reader_keys` finding (severity `warn`, stable `dedup_key`)
+routed to Discord ops via `findings.settings_zero_reader_keys.delivery`.
 
-**Advisory, not authoritative.** A key read EXCLUSIVELY via a path none
-of the above covers still surfaces as an orphan candidate:
+Seeded keys are checked earlier, in CI. `scripts/ci/settings_unread_seed_lint.py`
+fails a PR that seeds a key nothing in the repository names. Both use
+`services/settings_key_references.py`, so they agree on what naming a key means.
+
+The code check is there because a NULL stamp alone says little. On 2027-01-01
+1,183 keys had one and the code named nearly all of them. The **Integrations &
+Admin** Grafana board ("Settings Lifecycle — Orphan Candidates") still lists
+every key with no stamp. These reads leave none:
 
 - **Raw SQL** that doesn't call `record_read` (e.g.
   `findings_alert_router` reading the `findings.*` policies with
@@ -374,10 +377,11 @@ of the above covers still surfaces as an orphan candidate:
 
 The other direction has a limit too: a stamp never expires. A key whose
 last reader was deleted keeps the stamp its last read left, and the probe,
-which lists only NULL keys, will not report it.
+which starts from NULL keys, will not report it. The CI check will, if the key
+is seeded.
 
-A NULL `last_read_at` is a candidate, never proof. Verify each key
-from its readers in code before retiring it.
+Naming a key is not proof that it is read, and a shell script or dashboard can
+read one the package never names. Look for its readers before retiring it.
 
 ## See also
 

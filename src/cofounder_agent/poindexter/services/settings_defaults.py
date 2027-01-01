@@ -1497,18 +1497,6 @@ DEFAULTS: dict[str, str] = {
     # narration-fit stretches the gap between target and this cap. An advisory
     # short_script_trimmed finding fires when a trim bites.
     'video_short_max_seconds': '60',
-    # Minimum fraction of shots that must render for a video to SHIP
-    # (modules/content/atoms/_media_render.py). Below this ratio the render is
-    # treated as failed — empty output key, render_failed-class finding — so
-    # the media_reconciliation watchdog retries it instead of a badly degraded
-    # video shipping (2026-07-03: task 9318d724 shipped 2/7 shots). Partials
-    # at-or-above the ratio still ship and still emit the partial_render
-    # finding. '0' disables the gate (every partial ships, prior behaviour).
-    # DEPRECATED 2026-07-15: superseded by video_render_min_real_source_ratio.
-    # The "never drop a shot" ladder makes shots_rendered == shots_total on the
-    # happy path (failures become substitutes/cards), so a drop-count gate no
-    # longer sees an all-cards outage. Left seeded (inert) for backcompat.
-    'video_render_min_shot_ratio': '0.5',
     # Master switch for the guaranteed rung-3 branded card in the shot-list
     # renderer's fallback ladder. true (default) ⇒ a shot that renders no clip
     # from any real source is filled with a branded card so the timeline stays
@@ -1546,7 +1534,7 @@ DEFAULTS: dict[str, str] = {
     # treated as FAILED (empty output key → media_reconciliation re-dispatch)
     # rather than shipping a mostly-card video during an image-gen/Pexels
     # outage. At-or-above still ships and emits the partial_render finding. '0'
-    # disables the reject gate. Replaces video_render_min_shot_ratio.
+    # disables the reject gate.
     'video_render_min_real_source_ratio': '0.5',
     # Short-lane fit-to-narration (issue #867). Master switch: the short renderer
     # rescales the director's shots to span the ACTUAL narration so the final
@@ -6058,8 +6046,8 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # many days with last_read_at still NULL — gives newly-seeded keys time to be
     # read before they can be flagged, and self-suppresses on fresh installs.
     'settings_zero_reader_grace_days': '30',
-    # Cap the per-finding key list so a big backlog doesn't blow up the Discord
-    # embed / audit_log row.
+    # How many keys one finding lists, so a big backlog doesn't blow up the
+    # Discord embed / audit_log row. The count it gives is the real total.
     'settings_zero_reader_max_report': '50',
 
     # ----- Ollama decode/prefill split capture (ProbeDecodeSplitCoverageJob) -----
@@ -6834,7 +6822,6 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'seo.opportunity.target_ctr': '0.05',
     # ----- SEO Harvest Loop (Phase 2 — seo_refresh, #763) -----
     # meta_only: re-optimize seo_title + seo_description only; never the body.
-    'seo.refresh.scope': 'meta_only',
     # Approval-FIRST: the refresh_gate ships ENABLED, so re-publishing a live
     # post pauses for operator sign-off (unlike draft_gate, which ships off).
     # is_gate_enabled reads pipeline_gate_<gate_name>; gate_name='seo_refresh_gate'.
@@ -7684,7 +7671,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_short_target_seconds': {'owner': 'video', 'value_type': 'integer'},
     'media_narration_words_per_second': {'owner': 'video', 'value_type': 'float'},
     'video_short_max_seconds': {'owner': 'video', 'value_type': 'integer'},
-    'video_render_min_shot_ratio': {'owner': 'media_render', 'value_type': 'float'},
     'video_fallback_card_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
     'video_endcard_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
     'video_endcard_min_seconds': {'owner': 'media_render', 'value_type': 'float'},
@@ -9025,7 +9011,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'seo.refresh.min_impressions': {'owner': 'enqueue_seo_refreshes', 'value_type': 'integer'},
     'seo.refresh.outcome_measure_after_days': {'owner': 'measure_seo_refresh_outcomes', 'value_type': 'integer'},
     'seo.refresh.query_targets.auto_publish_after_clean_runs': {'owner': 'approval_gate', 'value_type': 'integer'},
-    'seo.refresh.scope': {'value_type': 'string'},
     'seo.striking_distance.min_impressions': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
     'seo.striking_distance.position_max': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
     'seo.striking_distance.position_min': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},

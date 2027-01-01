@@ -522,9 +522,8 @@ jobs:
 
       # Settings phantom-read ratchet: no NEW literal app_settings key read
       # in code that no seed source (settings_defaults.py /
-      # 0000_baseline.seeds.sql / brain/seed_app_settings.json) defines. The
-      # inverse of ProbeZeroReaderSettingsJob (a key that exists but is never
-      # read) — this catches a key that is READ but never EXISTS, so it can
+      # 0000_baseline.seeds.sql / brain/seed_app_settings.json) defines. This
+      # catches a key that is READ but never EXISTS, so it can
       # never be tuned and silently drifts from the real key forever.
       # gpu_scheduler.py read electricity_rate_kwh_usd — nothing seeded it, so
       # every gpu_task_sessions row was priced at the 0.12 code default while
@@ -536,6 +535,13 @@ jobs:
       - name: Settings phantom-read lint (no unseeded literal app_settings reads)
         if: steps.changes.outputs.needs_tests == 'true'
         run: python scripts/ci/settings_phantom_read_lint.py
+
+      # The other direction: a seeded app_settings key that no code names. It
+      # has a row, a description and an edit box, and changing it does nothing.
+      # Standard library only, about 3 s.
+      - name: Settings unread-seed lint (no setting that does nothing)
+        if: steps.changes.outputs.needs_tests == 'true'
+        run: python scripts/ci/settings_unread_seed_lint.py
 
       # GPU advisory-lock key is a five-party contract, and the two brain
       # consumers duplicate the int64 BY HAND (the brain runs stdlib+asyncpg

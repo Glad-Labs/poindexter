@@ -94,10 +94,10 @@ Four linear nodes:
 
 ### Scope: `meta_only`
 
-The v1 default (`seo.refresh.scope='meta_only'`) rewrites **title + meta
+A refresh rewrites **title + meta
 description only** — where click-through lives, and the safest edit to live
-content. Deeper scopes (`meta_and_intro`, `full`) are future, opt-in, and **add
-atoms** to the graph; they never branch the existing ones. Because the body is
+content. Deeper scopes are not built. They would **add
+atoms** to the graph, never branch the existing ones. Because the body is
 unchanged from an already-QA'd post, the human approval gate is the quality
 control — the canonical QA rails are intentionally omitted in v1 (they would,
 e.g., false-flag the post's own unchanged title as a duplicate).
@@ -139,14 +139,13 @@ knowing:
 
 ### Settings (`app_settings`)
 
-| Key                                         | Default     | Meaning                                                                                      |
-| ------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------- |
-| `seo.refresh.enabled`                       | `false`     | Master switch for auto-enqueueing refreshes.                                                 |
-| `seo.refresh.scope`                         | `meta_only` | Refresh aggressiveness.                                                                      |
-| `pipeline_gate_seo_refresh_gate`            | `true`      | Approval-first gate.                                                                         |
-| `seo.refresh.auto_publish_after_clean_runs` | `5`         | Trailing clean human approvals before the gate auto-approves (Lock 2). `0` = never graduate. |
-| `seo.refresh.outcome_measure_after_days`    | `14`        | Delay before measuring the refresh's effect.                                                 |
-| `seo.refresh.max_per_run`                   | `3`         | Max refresh tasks auto-enqueued per run.                                                     |
+| Key                                         | Default | Meaning                                                                                      |
+| ------------------------------------------- | ------- | -------------------------------------------------------------------------------------------- |
+| `seo.refresh.enabled`                       | `false` | Master switch for auto-enqueueing refreshes.                                                 |
+| `pipeline_gate_seo_refresh_gate`            | `true`  | Approval-first gate.                                                                         |
+| `seo.refresh.auto_publish_after_clean_runs` | `5`     | Trailing clean human approvals before the gate auto-approves (Lock 2). `0` = never graduate. |
+| `seo.refresh.outcome_measure_after_days`    | `14`    | Delay before measuring the refresh's effect.                                                 |
+| `seo.refresh.max_per_run`                   | `3`     | Max refresh tasks auto-enqueued per run.                                                     |
 
 ### Running one refresh by hand
 

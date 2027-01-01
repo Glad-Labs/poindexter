@@ -1886,7 +1886,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "app_settings keys with a NULL last_read_at older than the default 30-day grace window — nothing reads them via SiteConfig.get. ADVISORY: a key read ONLY via direct SQL or SettingsService.get also appears here, so verify before retiring. Mirrors ProbeZeroReaderSettingsJob (poindexter#756); the footer shows the candidate count.",
+      "description": "app_settings keys with a NULL last_read_at older than the default 30-day grace window — no process that stamps its reads has read them. Most are live: direct SQL, shell scripts and the brain read settings without stamping them. ProbeZeroReaderSettingsJob (poindexter#756) checks these against the code and reports only the ones nothing names; the footer counts every key listed here.",
       "fieldConfig": {
         "defaults": {
           "custom": {

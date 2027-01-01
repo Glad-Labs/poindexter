@@ -94,7 +94,7 @@ curl -N -X POST "localhost:8002/api/chat/conversations/$CONV/messages" -H "Autho
 | Key                                  | Default      | Meaning                                      |
 | ------------------------------------ | ------------ | -------------------------------------------- |
 | `console_chat_enabled`               | `false`      | Master switch for `/api/chat`                |
-| `console_chat_brain`                 | `local`      | `claude_code` Deep mode lands in P6 (#952)   |
+| `console_chat_brain`                 | `local`      | Not read yet: for the P6 deep mode (#952)    |
 | `console_chat_model`                 | `qwen2.5:7b` | Small + resident; coexists with render lanes |
 | `console_chat_turn_timeout_s`        | `120`        | Whole-turn deadline → `interrupted`          |
 | `console_chat_max_tool_calls`        | `8`          | Executions per turn before failing loud      |

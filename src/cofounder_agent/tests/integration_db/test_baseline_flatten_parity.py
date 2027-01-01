@@ -147,8 +147,6 @@ _REQUIRED_APP_SETTINGS_KEYS = (
     "deepeval_enabled",
     "guardrails_enabled",
     "ragas_enabled",
-    # Prefect cutover
-    "use_prefect_orchestration",
     # Auto-publish global gate
     "auto_publish_threshold",
     # image gen

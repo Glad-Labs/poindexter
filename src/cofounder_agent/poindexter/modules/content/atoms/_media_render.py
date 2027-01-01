@@ -20,13 +20,13 @@ What it does:
 2. Resolves the aspect profile (``9:16`` → 1080×1920, else 1920×1080) and
    threads the podcast narration + the ambient bed (#679) into the
    existing ``render_shot_list`` engine.
-3. On a partial render (some-but-not-all shots): below
-   ``app_settings.video_render_min_shot_ratio`` (default 0.5) the render is
-   treated as FAILED — ``partial_render_rejected`` finding, empty output, so
-   the media_reconciliation watchdog re-dispatches it instead of a badly
-   degraded video shipping (2026-07-03: a 2/7-shot video shipped). At or
-   above the ratio it ships with a ``partial_render`` finding so a degraded
-   video never ships silently (#689).
+3. A shot whose source fails is filled with a substitute or a branded card.
+   When too few shots come from a real source, below
+   ``app_settings.video_render_min_real_source_ratio`` (default 0.5), the
+   render is treated as FAILED: ``partial_render_rejected`` finding, empty
+   output, so the media_reconciliation watchdog re-dispatches it. At or above
+   the ratio it ships, with a ``partial_render`` finding so a degraded video
+   never ships silently (#689).
 4. On render failure emits a ``render_failed`` finding and returns empty —
    it NEVER raises, because a render failure must not halt the graph.
 """

@@ -5,7 +5,6 @@ from tests.unit._nonempty import nonempty
 
 
 def test_seo_refresh_settings_seeded():
-    assert DEFAULTS["seo.refresh.scope"] == "meta_only"
     # Approval-FIRST — the gate ships ENABLED (re-publishing a live post pauses
     # for sign-off), unlike draft_gate which ships disabled.
     assert DEFAULTS["pipeline_gate_seo_refresh_gate"] == "true"
