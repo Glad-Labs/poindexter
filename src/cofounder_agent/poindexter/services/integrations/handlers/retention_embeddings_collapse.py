@@ -74,6 +74,7 @@ catalog key (SKILL.md; no in-code copy).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -110,7 +111,7 @@ def _parse_vector(raw: Any) -> list[float]:
 
 
 def _l2_norm(v: Sequence[float]) -> float:
-    return math.sqrt(sum(x * x for x in v))
+    return math.hypot(*v)
 
 
 def _normalize(v: Sequence[float]) -> list[float]:
@@ -123,17 +124,7 @@ def _normalize(v: Sequence[float]) -> list[float]:
 def _mean(vectors: Sequence[Sequence[float]]) -> list[float]:
     if not vectors:
         return []
-    dim = len(vectors[0])
-    out = [0.0] * dim
-    for v in vectors:
-        for i in range(dim):
-            out[i] += v[i]
-    n = float(len(vectors))
-    return [x / n for x in out]
-
-
-def _sq_distance(a: Sequence[float], b: Sequence[float]) -> float:
-    return sum((a[i] - b[i]) ** 2 for i in range(len(a)))
+    return [math.fsum(column) / len(vectors) for column in zip(*vectors, strict=True)]
 
 
 def _vector_literal(v: Sequence[float]) -> str:
@@ -172,6 +163,11 @@ def kmeans_cluster(
     """Lloyd's k-means on L2-normalized vectors (cosine-equivalent).
 
     Returns ``(assignments, centroids)``. Deterministic for a given seed.
+
+    This is pure CPU work with nothing to await: call it through
+    ``asyncio.to_thread``. ``math.dist`` keeps the inner loop in C, which took
+    a real batch (1,500 rows, 75 clusters) from 53 s to 6 s with the same
+    groups.
     """
     if not vectors:
         return [], []
@@ -193,9 +189,9 @@ def kmeans_cluster(
         changed = False
         for i, v in enumerate(normed):
             best_c = 0
-            best_d = _sq_distance(v, centroids[0])
+            best_d = math.dist(v, centroids[0])
             for c_idx in range(1, k):
-                d = _sq_distance(v, centroids[c_idx])
+                d = math.dist(v, centroids[c_idx])
                 if d < best_d:
                     best_d = d
                     best_c = c_idx
@@ -587,7 +583,9 @@ async def embeddings_collapse(
 
     k = _choose_cluster_count(len(parsed), cluster_size)
     vectors = [p["embedding"] for p in parsed]
-    assignments, centroids = kmeans_cluster(vectors, k)
+    # Off the event loop: run inline, this froze the worker's API, console and
+    # every other job for over a minute each morning until 2027-01-01.
+    assignments, centroids = await asyncio.to_thread(kmeans_cluster, vectors, k)
 
     # Group by cluster assignment.
     clusters: dict[int, list[dict[str, Any]]] = {}

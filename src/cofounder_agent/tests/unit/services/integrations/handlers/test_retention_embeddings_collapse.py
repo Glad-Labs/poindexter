@@ -431,6 +431,44 @@ def test_kmeans_separates_two_obvious_clusters():
     assert len(centroids) == 2
 
 
+def test_kmeans_centroid_is_the_unit_mean_of_its_members():
+    import math
+
+    from poindexter.services.integrations.handlers.retention_embeddings_collapse import (
+        kmeans_cluster,
+    )
+
+    _, centroids = kmeans_cluster([[1.0, 0.0], [0.0, 1.0]], 1)
+
+    assert centroids[0] == pytest.approx([math.sqrt(0.5), math.sqrt(0.5)])
+
+
+@pytest.mark.asyncio
+async def test_grouping_runs_off_the_event_loop(monkeypatch):
+    """Inline, it froze the whole worker for over a minute every morning."""
+    import threading
+
+    from poindexter.services.integrations.handlers import (
+        retention_embeddings_collapse as mod,
+    )
+
+    ran_on: list[int] = []
+    real = mod.kmeans_cluster
+
+    def spy(vectors, k):
+        ran_on.append(threading.get_ident())
+        return real(vectors, k)
+
+    monkeypatch.setattr(mod, "kmeans_cluster", spy)
+    rows = [_embedding_row(i, f"s{i}", _vec("A", jitter=i * 0.01)) for i in range(4)]
+    await mod.embeddings_collapse(
+        None, site_config=None, row=_make_row(), pool=FakePool(candidate_rows=rows),
+    )
+
+    assert len(ran_on) == 1
+    assert ran_on[0] != threading.get_ident()
+
+
 def test_build_summary_text_truncates_long_preview():
     from poindexter.services.integrations.handlers.retention_embeddings_collapse import (
         build_summary_text,
