@@ -71,8 +71,8 @@ RUNTIME_WRITTEN_EXEMPT = {
         "agree on one root (root-owned files here broke a DR backup 2026-07-23)"
     ),
     "./infrastructure/grafana/provisioning": (
-        "mounted rw; alerting/ subtree is written at runtime by Grafana and "
-        "the worker"
+        "Grafana reads it (:ro), but the worker writes the alerting/ subtree at "
+        "runtime, so both must name the same root"
     ),
     "./infrastructure/grafana/provisioning/alerting": (
         "mounted rw; written at runtime by the worker"

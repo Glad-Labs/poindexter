@@ -48,14 +48,17 @@ it is:
   the home: media landed in ``<checkout>/.poindexter/`` while the host CLI
   and the backups looked in ``~/.poindexter`` (poindexter#1106). The home is
   ``${USERPROFILE:-${HOME}}``.
+- ``writable-code``: the repository's own tree (a relative source, or one under
+  ``${POINDEXTER_DEPLOY_ROOT}``) mounted without ``:ro``. On the operator host
+  that tree is the deploy clone, and the host runs scripts from it on every
+  deploy pass (glad-labs-stack#4200).
 
 ``EXEMPT`` lists the deliberate exceptions, one per (service, container path),
 each pinned to the one finding it covers and carrying its reason. The
 whole-dir ones must stay read-only.
 
-Out of scope, on purpose: plain relative and ``${POINDEXTER_DEPLOY_ROOT:-.}``
-sources (the deployed code tree; ``compose_mount_deploy_root_lint.py`` governs
-those), named volumes (including one whose ``driver_opts`` binds a host dir),
+Out of scope, on purpose: READ-ONLY mounts of the deployed code tree
+(``compose_mount_deploy_root_lint.py`` governs how those are spelled), named volumes (including one whose ``driver_opts`` binds a host dir),
 and the Docker socket, which is root on the host whatever this lint says.
 """
 
@@ -95,8 +98,10 @@ PROTECTED_ENTRIES = ("bootstrap.toml", "deploy", "deploy-sync", "cli-venv", "scr
 
 @dataclass(frozen=True)
 class Exemption:
-    kind: str  # "whole" | "protected" | "undeclared" | "escapes-project"
-    entry: str | None  # the ~/.poindexter entry it covers; None for "whole"
+    kind: str  # "whole" | "protected" | "undeclared" | "escapes-project" | "writable-code"
+    # The ~/.poindexter entry it covers, or for "writable-code" the path in the
+    # repository. None for "whole".
+    entry: str | None
     read_only: bool  # the mount must carry :ro / read_only: true
     reason: str
 
@@ -122,6 +127,21 @@ EXEMPT: dict[tuple[str, str], Exemption] = {
         reason="migration-drift self-heal resets the deploy clone (poindexter#228). "
         "The brain also holds the Docker socket, which is root on the host anyway.",
     ),
+    ("brain-daemon", "/host-prometheus/secrets"): Exemption(
+        kind="writable-code",
+        entry="infrastructure/prometheus/secrets",
+        read_only=False,
+        reason="the brain writes Prometheus' scrape keys here. Gitignored, and the "
+        "host runs nothing in it.",
+    ),
+    ("worker", "/etc/grafana-alerting"): Exemption(
+        kind="writable-code",
+        entry="infrastructure/grafana/provisioning/alerting",
+        read_only=False,
+        reason="RenderGrafanaAlertsJob writes alert-rules.yml here. The host runs "
+        "nothing in it, and a deploy's git reset replaces a planted symlink "
+        "without following it (checked 2027-01-01).",
+    ),
 }
 
 # Interpolation environments: the host kinds a compose file is run on.
@@ -144,6 +164,9 @@ class Mount:
     source: str  # as written, before interpolation
     target: str
     read_only: bool
+    # Long syntax says ``type: bind``, so a bare name there is a path. In short
+    # syntax a bare name is a named volume.
+    explicit_bind: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,7 +258,8 @@ def mount_from_long(fields: dict[str, str], *, file: str, line: int, service: st
     if "source" not in fields or "target" not in fields:
         raise ComposeScanError(f"{file}:{line}: long-syntax bind without source/target")
     read_only = str(fields.get("read_only", "false")).strip().lower() in {"true", "yes", "on"}
-    return Mount(file, line, service, str(fields["source"]), str(fields["target"]), read_only)
+    source, target = str(fields["source"]), str(fields["target"])
+    return Mount(file, line, service, source, target, read_only, explicit_bind=True)
 
 
 def scan_mounts(text: str, *, file: str) -> list[Mount]:
@@ -404,6 +428,16 @@ def classify(source: str, env: dict[str, str]) -> tuple[str, str | None] | None:
     return None
 
 
+def code_path(mount: Mount) -> str | None:
+    """The repository path *mount* binds, or None when it binds something else."""
+    env = {**HOST_ENVS["linux"], "POINDEXTER_DEPLOY_ROOT": "."}
+    resolved = interpolate(mount.source, env).replace("\\", "/")
+    if not (resolved.startswith(".") or mount.explicit_bind):
+        return None  # absolute, ~, or a named volume
+    path = PurePosixPath(posixpath.normpath(resolved))
+    return None if path.is_absolute() or path.parts[:1] in (("~",), ("..",)) else str(path)
+
+
 _DETAIL = {
     "whole": "exposes the WHOLE ~/.poindexter (bootstrap.toml, the deploy clone, "
     "everything the host executes)",
@@ -413,6 +447,8 @@ _DETAIL = {
     "dir is the deploy clone inside ~/.poindexter",
     "cwd-home": "spells the home ${USERPROFILE:-.}, which is the compose project dir "
     "on Linux and macOS; write ${USERPROFILE:-${HOME}}",
+    "writable-code": "can write to {entry} in the repository; on the operator host "
+    "that is the deploy clone, whose scripts the host runs. Add :ro",
 }
 
 _CWD_HOME_RE = re.compile(r"\$\{USERPROFILE:-\.\}")
@@ -435,6 +471,12 @@ def check_mount(mount: Mount) -> list[Finding]:
         else:
             detail = _DETAIL[verdict[0]].format(entry=verdict[1])
         found[verdict] = Finding(mount, verdict[0], verdict[1], detail)
+    code = None if found or mount.read_only else code_path(mount)
+    if code is not None:
+        exemption = EXEMPT.get((mount.service, mount.target))
+        if not exemption or (exemption.kind, exemption.entry) != ("writable-code", code):
+            detail = _DETAIL["writable-code"].format(entry=code)
+            found[("writable-code", code)] = Finding(mount, "writable-code", code, detail)
     return list(found.values())
 
 
@@ -461,14 +503,16 @@ def main() -> int:
     findings = [f for m in mounts for f in check_mount(m)]
 
     if findings:
-        print(f"{LINT}: FAIL — {len(findings)} mount(s) expose ~/.poindexter\n")
+        print(f"{LINT}: FAIL — {len(findings)} mount(s) give a container too much of the host\n")
         for f in findings:
             m = f.mount
             mode = "ro" if m.read_only else "rw"
             print(f"  {m.file}:{m.line}  {m.service}: {m.source} -> {m.target} ({mode})")
             print(f"      {f.kind}: {f.detail}")
         print(
-            "\nMount the one subdirectory the container uses, at its appuser home\n"
+            "\nFor writable-code: add :ro. If the container has to write there, write\n"
+            "to a named volume instead, or add an EXEMPT entry saying why not.\n"
+            "\nFor the rest: mount the one subdirectory the container uses, at its appuser home\n"
             "(/home/appuser/.poindexter/<entry>), read-only unless it writes there.\n"
             "A new media dir goes in ALLOWED_ENTRIES in this script, with a reason.\n"
             "A genuine exception goes in EXEMPT, naming the service, container path\n"

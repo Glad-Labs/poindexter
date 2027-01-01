@@ -284,7 +284,8 @@ services:
         required: false
     volumes:
       - grafana-data:/var/lib/grafana
-      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning
+      # Grafana only reads this. The worker writes alerting/ through its own mount.
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
       # Dashboards are now mounted READ-ONLY as the render SOURCE; the
       # entrypoint above renders them into /var/lib/grafana/dashboards (inside
       # the existing grafana-data volume), which is what the file provider

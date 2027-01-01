@@ -183,6 +183,63 @@ def test_the_project_dir_spelling_of_home_fails(entry: str) -> None:
     assert ("cwd-home", None) in _findings(entry)
 
 
+@pytest.mark.parametrize(
+    ("entry", "path"),
+    [
+        ("./scripts:/opt/scripts", "scripts"),
+        ("./scripts:/opt/scripts:rw", "scripts"),
+        ("./scripts:/opt/scripts:z", "scripts"),
+        (".:/repo", "."),
+        ("${POINDEXTER_DEPLOY_ROOT:-.}/src/cofounder_agent:/app", "src/cofounder_agent"),
+        ("${POINDEXTER_DEPLOY_ROOT}/scripts:/opt/scripts", "scripts"),
+        ("./infrastructure/../scripts:/opt/scripts", "scripts"),
+    ],
+)
+def test_a_writable_mount_of_the_repository_fails(entry: str, path: str) -> None:
+    """stack#4200: on the operator host the repository is the deploy clone."""
+    assert _findings(entry) == [("writable-code", path)]
+
+
+@pytest.mark.parametrize("source", ["scripts", "./scripts"])
+def test_a_writable_long_syntax_mount_of_the_repository_fails(source: str) -> None:
+    """``type: bind`` makes a bare name a path, where short syntax reads a volume."""
+    fields = {"type": "bind", "source": source, "target": "/opt/scripts"}
+    mount = LINT.mount_from_long(fields, file="t.yml", line=1, service="worker")
+    assert [(f.kind, f.entry) for f in LINT.check_mount(mount)] == [("writable-code", "scripts")]
+    fields["read_only"] = "true"
+    mount = LINT.mount_from_long(fields, file="t.yml", line=1, service="worker")
+    assert LINT.check_mount(mount) == []
+
+
+def test_grafana_reads_its_provisioning_folder_and_cannot_write_it() -> None:
+    entry = "./infrastructure/grafana/provisioning:/etc/grafana/provisioning"
+    assert _findings(entry + ":ro", service="grafana") == []
+    assert _findings(entry, service="grafana") == [
+        ("writable-code", "infrastructure/grafana/provisioning")
+    ]
+
+
+def test_a_writable_exemption_covers_one_folder_of_one_service() -> None:
+    target = "/etc/grafana-alerting:rw"
+    alerting = f"./infrastructure/grafana/provisioning/alerting:{target}"
+    assert _findings(alerting, service="worker") == []
+    assert _findings(alerting, service="prefect-worker") != []
+    assert _findings(f"./scripts:{target}", service="worker") == [("writable-code", "scripts")]
+
+
+def test_every_writable_exemption_is_still_mounted() -> None:
+    """An exemption nothing uses is an open door nobody is watching."""
+    mounted = {
+        (m.service, m.target)
+        for path in nonempty(_present(), "compose files")
+        for m in LINT.scan_mounts(path.read_text(encoding="utf-8"), file=path.name)
+        if not m.read_only
+    }
+    writable = {key for key, e in LINT.EXEMPT.items() if e.kind == "writable-code"}
+    assert writable, "no writable-code exemption left: delete this test with the kind"
+    assert writable <= mounted
+
+
 # --- exemptions are pinned to one mount and one finding ---------------------
 
 

@@ -34,11 +34,15 @@ Two reasons, either sufficient:
 
 Until glad-labs-stack#4186 (2026-09-28), worker, pipeline-bot and prefect-worker did mount the whole directory, read-write at `/root/.poindexter`, commented as kept "for code paths that still reference `/root/.poindexter` or `HOST_HOME=/root`". There were none. `HOST_HOME` had no reader after #2254 (2026-07-10), and no code or settings row pointed under `/root`. On Linux the host dir's `0700` kept uid 1001 out, so the processes got `Permission denied`. Container root (`docker exec -u root`), a `chmod` or ACL on the host dir, or a Docker Desktop host (which never enforced that mode) would have exposed all of it. The mount, `HOST_HOME`, the duplicate `/root/Downloads` mount and the `chmod 0711 /root` in `Dockerfile.worker` that made `/root` traversable were removed together.
 
-`scripts/ci/compose_poindexter_home_mount_lint.py` (in the `migrations-smoke` job) fails CI when any compose service mounts `~/.poindexter` or an ancestor of it (`~`, `/`), mounts a protected entry (`bootstrap.toml*`, `deploy`, `deploy-sync`, `cli-venv`, `scripts`, `worktrees`), or mounts a subdirectory its `ALLOWED_ENTRIES` doesn't declare. Its `EXEMPT` table lists the three deliberate exceptions, each with its reason:
+`scripts/ci/compose_poindexter_home_mount_lint.py` (in the `migrations-smoke` job) fails CI when any compose service mounts `~/.poindexter` or an ancestor of it (`~`, `/`), mounts a protected entry (`bootstrap.toml*`, `deploy`, `deploy-sync`, `cli-venv`, `scripts`, `worktrees`), or mounts a subdirectory its `ALLOWED_ENTRIES` doesn't declare. It also fails a mount of the repository's own files that isn't read-only, because on an operator host those files are the deploy clone. Its `EXEMPT` table lists the deliberate exceptions, each with its reason:
 
 - `backup-offsite` mounts the whole dir **read-only** for the offsite config snapshot. `bootstrap.toml` is what it backs up.
 - `cadvisor` mounts `/` **read-only**, the standard cAdvisor host-filesystem mount.
 - `brain-daemon` mounts the deploy clone read-write so the migration-drift self-heal can reset it.
+- `brain-daemon` writes Prometheus' scrape keys to `infrastructure/prometheus/secrets`.
+- `worker` writes Grafana's rendered alert rules to `infrastructure/grafana/provisioning/alerting`.
+
+The last two are inside the deploy clone, but the host runs nothing from either folder (glad-labs-stack#4200).
 
 ## Upgrading a Linux or macOS consumer install (2026-10-14)
 

@@ -349,6 +349,11 @@ the container can end up running your working tree, with no error.
 `scripts/ci/compose_mount_deploy_root_lint.py` checks this. Files a container
 writes at run time are listed there as exceptions, with the reason.
 
+Mount it read-only (`:ro`) too. The host runs scripts from the clone, so a
+container that can write to it can change what the host runs.
+`scripts/ci/compose_poindexter_home_mount_lint.py` fails a writable one that isn't
+listed in its exceptions.
+
 ## Rolling back
 
 ### Automatic: a rebuilt image that doesn't start
