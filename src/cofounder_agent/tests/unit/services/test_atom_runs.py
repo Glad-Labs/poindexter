@@ -87,8 +87,12 @@ class TestStatusOf:
     def test_skipped_wins(self):
         assert atom_runs._status_of(_Rec(name="a", ok=True, skipped=True)) == "skipped"
 
-    def test_halted(self):
-        assert atom_runs._status_of(_Rec(name="a", ok=False, halted=True)) == "halted"
+    def test_halted_is_a_step_that_stopped_the_run_on_purpose(self):
+        assert atom_runs._status_of(_Rec(name="a", ok=True, halted=True)) == "halted"
+
+    def test_a_step_that_raised_is_an_error_though_it_also_halts(self):
+        """The architect records a raise as ok=False, halted=True."""
+        assert atom_runs._status_of(_Rec(name="a", ok=False, halted=True)) == "error"
 
     def test_error(self):
         assert atom_runs._status_of(_Rec(name="a", ok=False)) == "error"

@@ -3467,7 +3467,7 @@
       "id": 75,
       "title": "Render outcomes by atom (success vs failure)",
       "type": "table",
-      "description": "atom_runs statuses are 'ok' / 'halted'. Fixed 2026-07-02: the query counted status='success' (never emitted) so every atom showed 0% success.",
+      "description": "Any status other than 'ok' counts as a failure. A step that crashed is stored as 'error' since 2027-01-01, and as 'halted' before that.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"

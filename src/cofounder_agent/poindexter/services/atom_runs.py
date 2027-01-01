@@ -40,16 +40,19 @@ def _truthy(value: Any) -> bool:
 def _status_of(record: Any) -> str:
     """Map a TemplateRunRecord's flags to one status token.
 
-    Precedence: skipped -> halted -> error -> ok. ``halted`` covers a node
-    that requested a graph halt (e.g. QA reject); ``error`` is a not-ok
-    record that didn't explicitly halt; ``ok`` is the success path.
+    Precedence: skipped -> error -> halted -> ok. ``error`` is a step that
+    failed: it raised, timed out, or returned not-ok, whether or not that
+    stopped the run. ``halted`` is a step that worked and stopped the run on
+    purpose. A raising step carries both flags, and until 2027-01-01
+    ``halted`` won, so all 26 rows stored as ``halted`` were crashes
+    (poindexter#643).
     """
     if getattr(record, "skipped", False):
         return "skipped"
-    if getattr(record, "halted", False):
-        return "halted"
     if not getattr(record, "ok", False):
         return "error"
+    if getattr(record, "halted", False):
+        return "halted"
     return "ok"
 
 

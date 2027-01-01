@@ -58,12 +58,12 @@ class TestStatusOf:
         r = TemplateRunRecord(name="x", ok=False, halted=True, skipped=True)
         assert _status_of(r) == "skipped"
 
-    def test_halted_beats_error(self):
+    def test_error_beats_halted(self):
         from poindexter.services.atom_runs import _status_of
         from poindexter.services.template_runner import TemplateRunRecord
 
         r = TemplateRunRecord(name="x", ok=False, halted=True)
-        assert _status_of(r) == "halted"
+        assert _status_of(r) == "error"
 
     def test_not_ok_without_halt_is_error(self):
         from poindexter.services.atom_runs import _status_of
@@ -187,7 +187,7 @@ class TestWrapAtomExceptionPath:
         assert sink[0].ok is False
         assert sink[0].halted is True
 
-    async def test_exception_record_persists_with_halted_status(self):
+    async def test_exception_record_persists_with_error_status(self):
         from poindexter.services.atom_runs import persist_atom_runs
         from poindexter.services.pipeline_architect import _wrap_atom
 
@@ -204,7 +204,7 @@ class TestWrapAtomExceptionPath:
                                     template_slug="canonical_blog", records=sink)
         assert n == 1
         _, args = pool.executed[0]
-        assert args[11] == "halted"   # status derived from record
+        assert args[11] == "error"   # status derived from record
 
 
 @pytest.mark.unit
