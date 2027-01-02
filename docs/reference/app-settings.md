@@ -2,7 +2,7 @@
 
 > **Auto-generated from live `app_settings` table on 2027-01-01.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
-> 650 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
+> 640 active rows across 54 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
 > Generated values are example/per-operator. Set yours via `poindexter settings set <key> <value>` (add `--secret` to store the value encrypted with `is_secret=true`).
 
@@ -32,7 +32,7 @@ The worker re-reads on every poll; no restart needed.
 - [backup](#backup) (31 keys)
 - [brain](#brain) (13 keys)
 - [brain-probes](#brain-probes) (7 keys)
-- [cli](#cli) (3 keys)
+- [cli](#cli) (2 keys)
 - [cloudflare](#cloudflare) (2 keys)
 - [content](#content) (14 keys)
 - [content_qa](#content-qa) (4 keys)
@@ -41,7 +41,7 @@ The worker re-reads on every poll; no restart needed.
 - [experiments](#experiments) (3 keys)
 - [features](#features) (3 keys)
 - [firefighter](#firefighter) (7 keys)
-- [general](#general) (284 keys)
+- [general](#general) (280 keys)
 - [gpu](#gpu) (1 key)
 - [identity](#identity) (16 keys)
 - [image](#image) (2 keys)
@@ -50,18 +50,17 @@ The worker re-reads on every poll; no restart needed.
 - [integrations](#integrations) (9 keys)
 - [llm_routing](#llm-routing) (2 keys)
 - [logging](#logging) (2 keys)
-- [media](#media) (9 keys)
+- [media](#media) (6 keys)
 - [memory_alerts](#memory-alerts) (3 keys)
 - [memory_compression](#memory-compression) (3 keys)
 - [model_roles](#model-roles) (4 keys)
 - [models](#models) (2 keys)
-- [monitoring](#monitoring) (46 keys)
+- [monitoring](#monitoring) (45 keys)
 - [newsletter](#newsletter) (3 keys)
 - [niche_pivot](#niche-pivot) (8 keys)
 - [notifications](#notifications) (3 keys)
 - [observability](#observability) (14 keys)
 - [ops-triage](#ops-triage) (1 key)
-- [orchestration](#orchestration) (1 key)
 - [performance](#performance) (4 keys)
 - [pipeline](#pipeline) (25 keys)
 - [plugins](#plugins) (38 keys)
@@ -170,7 +169,6 @@ The worker re-reads on every poll; no restart needed.
 | Key | Default | Classification | Description |
 | --- | --- | --- | --- |
 | `cli_post_create_idempotency_enabled` | `true` |  | Master switch for `poindexter post create` idempotency (#338). When 'true', a second invocation with the same compute... |
-| `cli_post_create_idempotency_strategy` | `slug_or_content_hash` |  | Reserved for future variants of the `poindexter post create` (#338) idempotency-key derivation. Today only 'slug_or_c... |
 | `cli_post_create_idempotency_window_minutes` | `30` |  | Dedup window for `poindexter post create` (#338). A second invocation with the same idempotency key WITHIN this many ... |
 
 ## cloudflare
@@ -281,7 +279,6 @@ The worker re-reads on every poll; no restart needed.
 | `database_pool_min_size` | `5` |  | Min DB pool connections |
 | `deepeval_enabled` | `true` |  |  |
 | `default_media_to_generate` | `` |  | Comma-separated list of media to generate alongside each new post when --media isn't passed. Empty = blog post only. ... |
-| `default_workflow_gates` | `topic,draft,final` |  | Comma-separated gate sequence applied to new posts when --gates isn't passed. Empty string = fully autonomous (no hum... |
 | `development_mode` | `false` |  | Enable development mode |
 | `devto_api_base` | `https://dev.to/api` |  | Auto-seeded by services.settings_defaults (#379) |
 | `disable_auth_for_dev` | `false` |  | Disable auth in development |
@@ -338,7 +335,6 @@ The worker re-reads on every poll; no restart needed.
 | `findings.topic_gap.fallback` | `log_only` |  |  |
 | `findings.uncategorized_post_autofixed.delivery` | `log_only` |  |  |
 | `flux_schnell_server_url` | `` |  | Auto-seeded by services.settings_defaults (#379) |
-| `glitchtip_api_token` | `` |  |  |
 | `glitchtip_triage_alert_freshness_hours` | `24` |  |  |
 | `glitchtip_triage_default_resolve_max_count` | `50` |  |  |
 | `google_sitemap_ping_url` | `` |  | Auto-seeded by services.settings_defaults (#379) |
@@ -348,7 +344,6 @@ The worker re-reads on every poll; no restart needed.
 | `gpu_gaming_confirm_checks` | `2` |  | Consecutive high-util checks to confirm gaming |
 | `gpu_metrics_staleness_threshold_minutes` | `15` |  |  |
 | `grafana_alert_sync_interval_cycles` | `3` |  |  |
-| `grafana_user` | `admin` |  | Grafana admin username |
 | `guardrails_enabled` | `false` |  |  |
 | `host_home` | `` |  | Host home directory for Docker volume mounts |
 | `image_gen_enabled` | `true` |  | Master toggle for the image-gen featured/inline image pipeline. When false, source_featured_image skips the image-gen... |
@@ -376,7 +371,6 @@ The worker re-reads on every poll; no restart needed.
 | `owner_name` | `*(per-operator)*` | per-operator | Site owner display name |
 | `pexels_api_base` | `https://api.pexels.com/v1` |  | Auto-seeded by services.settings_defaults (#379) |
 | `pipeline_dry_run_mode` | `false` |  |  |
-| `pipeline_explicit_writer_unload_before_image_gen` | `true` |  | Auto-seeded by services.settings_defaults (#379) |
 | `pipeline_gate_final_publish_approval` | `off` |  | HITL approval gate 'final_publish_approval': on/off (auto-managed by approval_service) |
 | `pipeline_use_graph_def` | `true` |  |  |
 | `pipeline_writer_model` | `ollama/gemma3:27b` |  |  |
@@ -626,9 +620,6 @@ The worker re-reads on every poll; no restart needed.
 | `podcast_tts_format` | `mp3` |  | Output audio format for podcast narration files. Options: wav, mp3, opus, flac. wav is lossless and universally playa... |
 | `podcast_tts_model` | `speaches-ai/Kokoro-82M-v1.0-ONNX` |  | Kokoro model id passed to Speaches for podcast TTS. Keep in sync with voice_agent_tts_model unless a different model ... |
 | `podcast_tts_voice` | `bf_emma` |  | Kokoro voice id for podcast narration. Options: bf_emma, bf_isabella, am_michael, etc. (matches voice_agent_tts_voice... |
-| `preferred_ai_video_style` | `flat_vector,isometric,isometric_voxel...` |  | Comma-list of stylized AI-video shot styles (drawn from image_styles pool). Director rotates per-shot. Operator note ... |
-| `stable_audio_open_default_duration_s` | `5.0` |  | Default audio clip duration in seconds for Stable Audio Open. Capped at 47s (model maximum). 5s is typical for intro ... |
-| `stable_audio_open_output_format` | `wav` |  | Output format for Stable Audio Open clips: wav, mp3, ogg, flac. wav is lossless and preferred for video muxing. |
 
 ## memory_alerts
 
@@ -689,7 +680,6 @@ The worker re-reads on every poll; no restart needed.
 | `grafana_alert_sync_enabled` | `true` |  | Master switch for the brain daemon's Grafana alert sync loop. Set to 'false' to disable the loop entirely without rem... |
 | `grafana_api_base_url` | `http://poindexter-grafana:3000` |  | Grafana base URL the brain daemon uses to push alert rules and contact points. Defaults to the docker-compose service... |
 | `morning_brief_enabled` | `true` |  | Master switch for the morning_brief scheduled job. When false the job short-circuits and never queries Postgres. |
-| `morning_brief_hour_local` | `7` |  | Local-time hour the morning_brief job fires (informational; the active schedule lives in the Job class cron expressio... |
 | `morning_brief_lookback_hours` | `24` |  | Lookback window in hours used to roll up published posts, awaiting_approval entries, failed tasks, alert counts, cost... |
 | `morning_brief_telegram_critical_only` | `true` |  | When true the brief only pings Telegram on critical-severity alerts or failed tasks (Discord still always receives th... |
 | `probe_webhook_freshness_enabled` | `true` |  | Master switch for the brain's webhook-freshness probe. When true, the probe checks revenue_events / subscriber_events... |
@@ -766,12 +756,6 @@ The worker re-reads on every poll; no restart needed.
 | Key | Default | Classification | Description |
 | --- | --- | --- | --- |
 | `ops_triage_writer_model` | `ollama/granite4.2:3b` |  | Local Ollama model used for brain alert triage (the /api/triage endpoint). Defaults to granite4.2:3b — small (~2.24 G... |
-
-## orchestration
-
-| Key | Default | Classification | Description |
-| --- | --- | --- | --- |
-| `use_prefect_orchestration` | `true` |  | Prefect orchestration cutover flag (#410 Stage 4 complete 2026-05-16). Permanently true — services/task_executor.py w... |
 
 ## performance
 
