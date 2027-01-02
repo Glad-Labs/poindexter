@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [0.170.0](https://github.com/Glad-Labs/poindexter/compare/v0.169.5...v0.170.0) (2027-01-02)
+
+
+### Features
+
+* **worker:** report it when something freezes the worker ([#5029](https://github.com/Glad-Labs/poindexter/issues/5029))
+
+
+### Bug Fixes
+
+* **compose:** no new container can write to the code the host runs ([#5021](https://github.com/Glad-Labs/poindexter/issues/5021)), refs [#4200](https://github.com/Glad-Labs/poindexter/issues/4200)
+* **content:** an "In brief" summary no longer outlives the number it quotes ([#5025](https://github.com/Glad-Labs/poindexter/issues/5025))
+* **deps:** glob 15.0.21, for the ignore bypass in 15.0.13 and older ([#5022](https://github.com/Glad-Labs/poindexter/issues/5022))
+* **pipeline:** a step that crashed is stored as an error, not as a halt ([#5027](https://github.com/Glad-Labs/poindexter/issues/5027))
+* **retention:** grouping old session memories no longer freezes the worker ([#5028](https://github.com/Glad-Labs/poindexter/issues/5028))
+* **settings:** twelve more settings that did nothing, and a check that stops new ones ([#5024](https://github.com/Glad-Labs/poindexter/issues/5024))
+* **site:** send each page's text, not a loading placeholder, and fix the footer's year ([#5030](https://github.com/Glad-Labs/poindexter/issues/5030))
+
 ## [0.169.5](https://github.com/Glad-Labs/poindexter/compare/v0.169.4...v0.169.5) (2027-01-01)
 
 
